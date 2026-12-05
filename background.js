@@ -1,0 +1,1449 @@
+// ---------------------------------------------------------------------------
+// Service worker: orchestration, persistence and download handoff.
+//
+// The SW owns NO network work and no long-running loop. Chrome evicts it after
+// ~30s idle, so everything that must survive lives in storage:
+//
+//   chrome.storage.session  scan results, per tab. Cleared when the browser
+//                           closes — exactly the lifetime of a tab's list.
+//   chrome.storage.local    jobs and settings. Survives restarts, so finished
+//                           downloads stay in history.
+//
+// On every wake-up the SW reconciles persisted jobs against what the offscreen
+// document is actually running. Anything that was running while the SW slept
+// and is no longer running becomes `interrupted` with a Resume button.
+// ---------------------------------------------------------------------------
+
+import { createJob, transition, canTransition, STATE, ERROR, isExpiredUrlError } from "./core/job.mjs";
+import { classify, KIND, MEDIA_EXT_PATTERN, HLS_EXTENSIONS, DASH_EXTENSIONS, DIRECT_EXTENSIONS } from "./core/classify.mjs";
+import { sanitizeSubfolder } from "./core/name.mjs";
+
+const OFFSCREEN_PATH = "offscreen/offscreen.html";
+const SCAN_PREFIX = "scan:";
+const JOBS_KEY = "jobs";
+const SETTINGS_KEY = "settings";
+const DNR_PREFIX = "dnr:";
+
+/**
+ * How long a job may sit in a running state without the offscreen document
+ * having confirmed it.
+ *
+ * Starting a job persists it first and hands it to the offscreen document
+ * second, and the offscreen document reports it as live only once its own
+ * startup has finished. A reconciliation in that window would see a job that is
+ * definitely running and call it interrupted, so anything this fresh is left
+ * alone; the next reconcile — the offscreen document registers itself on load —
+ * picks it up.
+ */
+const RECONCILE_GRACE_MS = 20000;
+
+/**
+ * How long a stopped live recording may take to hand its file over before the
+ * backstop in `armStopWatchdog` parks it as `interrupted`. Finalizing a
+ * recording is a local remux/verify of bytes already on disk, so seconds.
+ */
+const STOP_GRACE_MS = 8000;
+
+const DEFAULTS = {
+  subfolder: "VideoGrabber",
+  concurrency: 4,
+  maxHistory: 200,
+  // Live recording caps, copied onto every live job. 0 means "no limit" in
+  // each case; a 0 pollIntervalMs lets the engine follow the playlist's own
+  // target duration, which is the only value that adapts to the stream.
+  liveMaxSec: 0,
+  liveMaxBytes: 0,
+  pollIntervalMs: 0,
+};
+
+const RUNNING_STATES = [STATE.QUEUED, STATE.RESOLVING, STATE.DOWNLOADING, STATE.VERIFYING, STATE.FINALIZING];
+const FINISHED_STATES = [STATE.DONE, STATE.FAILED, STATE.UNSUPPORTED];
+
+/** OPFS files are named after their job. */
+const FILE_SUFFIX = ".bin";
+/**
+ * How many completed downloads keep their bytes in the profile. They are what
+ * makes an offline preview and an instant re-download possible, so the newest
+ * few are worth the disk — but only the newest few: with unlimitedStorage and
+ * no ceiling, every finished job would otherwise sit there forever.
+ */
+const KEEP_FINISHED_FILES = 6;
+
+// ---------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------
+
+async function getSettings() {
+  const { [SETTINGS_KEY]: saved } = await chrome.storage.local.get(SETTINGS_KEY);
+  return { ...DEFAULTS, ...(saved || {}) };
+}
+
+async function listJobs() {
+  const { [JOBS_KEY]: jobs } = await chrome.storage.local.get(JOBS_KEY);
+  return jobs || {};
+}
+
+/**
+ * All job writes funnel through one promise chain, so two rapid progress
+ * messages from the offscreen document cannot clobber each other's updates.
+ */
+let jobChain = Promise.resolve();
+
+function withJobs(fn) {
+  const run = async () => {
+    const jobs = await listJobs();
+    const result = await fn(jobs);
+    const dropped = await pruneHistory(jobs);
+    await chrome.storage.local.set({ [JOBS_KEY]: jobs });
+    await removeJobFiles(dropped);
+    return result;
+  };
+  jobChain = jobChain.then(run, run);
+  return jobChain;
+}
+
+function saveJob(job) {
+  return withJobs((jobs) => {
+    jobs[job.id] = { ...job, updatedAt: Date.now() };
+    return jobs[job.id];
+  });
+}
+
+function updateJob(id, fn) {
+  return withJobs((jobs) => {
+    const job = jobs[id];
+    if (!job) return null;
+    const next = fn(job) || job;
+    jobs[id] = { ...next, updatedAt: Date.now() };
+    return jobs[id];
+  });
+}
+
+/**
+ * Drop the oldest finished jobs once the list is over its ceiling.
+ * Returns the ids that were dropped, so their offscreen copies can go too —
+ * a record without a file is a leak, and a file without a record is garbage.
+ */
+async function pruneHistory(jobs) {
+  const settings = await getSettings();
+  const entries = Object.values(jobs);
+  if (entries.length <= settings.maxHistory) return [];
+  const finished = entries
+    .filter((j) => FINISHED_STATES.includes(j.state))
+    .sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
+  let excess = entries.length - settings.maxHistory;
+  const dropped = [];
+  for (const j of finished) {
+    if (excess <= 0) break;
+    delete jobs[j.id];
+    dropped.push(j.id);
+    excess--;
+  }
+  return dropped;
+}
+
+/**
+ * Delete the offscreen copies belonging to jobs that no longer exist.
+ * Deliberately does not create the offscreen document: if it is not running
+ * there is nothing to clean up in this session.
+ */
+async function removeJobFiles(ids) {
+  for (const id of ids || []) {
+    if (!id) continue;
+    try {
+      await chrome.runtime.sendMessage({ type: "OFFSCREEN_REMOVE_FILE", name: `${id}${FILE_SUFFIX}` });
+    } catch (e) {
+      return;
+    }
+  }
+}
+
+/**
+ * Reconcile the offscreen store with the job list.
+ *
+ * A file is kept while its job can still use it: queued or running (obviously),
+ * and paused or interrupted, because resuming reads the bytes back. Of the
+ * completed jobs only the newest KEEP_FINISHED_FILES keep their copy — those
+ * feed the offline peek and a re-download from disk. Everything else, including
+ * files whose job record is gone, is deleted.
+ */
+async function sweepFiles() {
+  let files;
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: "OFFSCREEN_LIST_FILES" });
+    files = reply && Array.isArray(reply.files) ? reply.files : null;
+  } catch (e) {
+    return;
+  }
+  if (!files || !files.length) return;
+
+  const jobs = await listJobs();
+  const entries = Object.values(jobs).filter((job) => job && job.id);
+  const keep = new Set();
+  for (const job of entries) {
+    if (!FINISHED_STATES.includes(job.state)) keep.add(job.id);
+  }
+  entries
+    .filter((job) => job.state === STATE.DONE)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, KEEP_FINISHED_FILES)
+    .forEach((job) => keep.add(job.id));
+
+  for (const file of files) {
+    const name = String((file && file.name) || "");
+    if (!name.endsWith(FILE_SUFFIX)) continue;
+    if (keep.has(name.slice(0, -FILE_SUFFIX.length))) continue;
+    try {
+      await chrome.runtime.sendMessage({ type: "OFFSCREEN_REMOVE_FILE", name });
+    } catch (e) {
+      return;
+    }
+  }
+}
+
+/**
+ * Apply a state change, refusing impossible transitions rather than storing
+ * one. A rejected change is dropped: the persisted state stays truthful.
+ */
+function applyState(job, to, patch = {}) {
+  if (!to || to === job.state) return { ...job, ...patch, updatedAt: Date.now() };
+  if (!canTransition(job.state, to)) return job;
+  return transition(job, to, patch);
+}
+
+/** Broadcast to every open UI. No UI open is normal, not an error. */
+function broadcast(message) {
+  try {
+    chrome.runtime.sendMessage(message).catch(() => {});
+  } catch {
+    /* no receiving end */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scan results, per tab (session storage)
+// ---------------------------------------------------------------------------
+
+async function readScan(tabId) {
+  const { [SCAN_PREFIX + tabId]: entry } = await chrome.storage.session.get(SCAN_PREFIX + tabId);
+  return entry || { tabId, items: [], updatedAt: 0, pageUrl: "" };
+}
+
+async function writeScan(tabId, entry) {
+  const next = { ...entry, tabId, updatedAt: Date.now() };
+  await chrome.storage.session.set({ [SCAN_PREFIX + tabId]: next });
+  updateBadge(tabId, next.items);
+  broadcast({ type: "SCAN_UPDATED", tabId, items: next.items, pageUrl: next.pageUrl, updatedAt: next.updatedAt });
+  return next;
+}
+
+async function updateBadge(tabId, items) {
+  try {
+    const count = items ? items.length : 0;
+    await chrome.action.setBadgeText({ tabId, text: count ? String(count) : "" });
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: "#2f6f4f" });
+  } catch {
+    /* tab closed */
+  }
+}
+
+/** Dedupe key: the fragment is irrelevant, the query is not (it carries tokens). */
+function normalizeUrl(url) {
+  try {
+    const u = new URL(url);
+    u.hash = "";
+    return u.href;
+  } catch {
+    return String(url || "");
+  }
+}
+
+function guessTitle(url) {
+  try {
+    const p = new URL(url).pathname.split("/").filter(Boolean).pop() || "video";
+    return decodeURIComponent(p);
+  } catch {
+    return "video";
+  }
+}
+
+/**
+ * Add or merge a detected item. One row per normalized URL, so the same video
+ * reported by the DOM, by Resource Timing and by webRequest merges into one.
+ */
+async function addDetected(tabId, incoming) {
+  const scan = await readScan(tabId);
+
+  // blob: URLs are NEVER offered for download. We record only that a player
+  // exists, so the panel can explain that the real URL will appear once the
+  // underlying network requests are seen.
+  if (incoming.isBlob) {
+    if (scan.items.some((i) => i.placeholder)) return null;
+    const item = {
+      id: `blob_${tabId}_${Date.now().toString(36)}`,
+      tabId,
+      frameId: incoming.frameId ?? 0,
+      pageUrl: incoming.pageUrl || "",
+      url: "",
+      normalized: "",
+      kind: "unresolved",
+      placeholder: true,
+      // A blob player has no name of its own, so the page title is the one
+      // label that tells the user which page it belongs to.
+      title: incoming.pageTitle || incoming.title || "",
+      variants: [],
+      duration: 0,
+      drm: null,
+      status: "resolving",
+      note: "This player feeds MediaSource from a blob: URL. The real media URL appears here once its network requests are seen.",
+      sources: ["dom"],
+      discoveredAt: Date.now(),
+    };
+    scan.items.push(item);
+    if (incoming.pageUrl) scan.pageUrl = incoming.pageUrl;
+    await writeScan(tabId, scan);
+    return item;
+  }
+
+  const normalized = normalizeUrl(incoming.url);
+  if (!normalized) return null;
+
+  const existing = scan.items.find((i) => i.normalized === normalized);
+  if (existing) {
+    let touched = false;
+    if (incoming.drm && !existing.drm) {
+      existing.drm = incoming.drm;
+      touched = true;
+    }
+    if (incoming.duration && !existing.duration) {
+      existing.duration = incoming.duration;
+      touched = true;
+    }
+    const named = incoming.itemTitle || incoming.title;
+    if (named && !existing.title) {
+      existing.title = named;
+      touched = true;
+    }
+    if (typeof incoming.frameId === "number" && existing.frameId == null) {
+      existing.frameId = incoming.frameId;
+      touched = true;
+    }
+    const src = incoming.source || "dom";
+    if (!existing.sources.includes(src)) {
+      existing.sources.push(src);
+      touched = true;
+    }
+    if (touched) await writeScan(tabId, scan);
+    return existing;
+  }
+
+  const cls = classify({ url: incoming.url, contentType: incoming.contentType || "" });
+  const item = {
+    id: `it_${tabId}_${Math.random().toString(36).slice(2, 10)}`,
+    tabId,
+    frameId: incoming.frameId ?? 0,
+    pageUrl: incoming.pageUrl || scan.pageUrl || "",
+    url: incoming.url,
+    normalized,
+    kind: cls.kind,
+    title: incoming.itemTitle || incoming.title || guessTitle(incoming.url),
+    variants: [],
+    duration: incoming.duration || 0,
+    drm: incoming.drm || null,
+    status: "ready",
+    note: "",
+    poster: incoming.poster || "",
+    contentType: incoming.contentType || "",
+    sources: [incoming.source || "dom"],
+    discoveredAt: Date.now(),
+  };
+  scan.items.push(item);
+  if (incoming.pageUrl) scan.pageUrl = incoming.pageUrl;
+  await writeScan(tabId, scan);
+  return item;
+}
+
+// ---------------------------------------------------------------------------
+// Network observation. MV3 webRequest is observe-only: we classify responses,
+// we never modify or block them. Header rewriting is done with DNR (below).
+// ---------------------------------------------------------------------------
+
+// Built from core/classify.mjs's canonical list, so the observation filter can
+// never be narrower than what the classifier and the content script understand.
+const TRACKED_EXT = new RegExp(`\\.${MEDIA_EXT_PATTERN}(?:[?#]|$)`, "i");
+const OBSERVED_TYPES = ["media", "xmlhttprequest", "other"];
+
+const inFlight = new Map(); // requestId -> { url, frameId, tabId, time }
+
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    if (!TRACKED_EXT.test(details.url) && details.type !== "media") return;
+    inFlight.set(details.requestId, {
+      url: details.url,
+      frameId: details.frameId,
+      tabId: details.tabId,
+      time: Date.now(),
+    });
+    if (inFlight.size > 400) {
+      const cutoff = Date.now() - 120000;
+      for (const [k, v] of inFlight) if (v.time < cutoff) inFlight.delete(k);
+    }
+  },
+  { urls: ["<all_urls>"], types: OBSERVED_TYPES }
+);
+
+chrome.webRequest.onResponseStarted.addListener(
+  (details) => {
+    const req = inFlight.get(details.requestId);
+    inFlight.delete(details.requestId);
+    if (!req || details.tabId < 0) return;
+
+    const contentType = headerValue(details.responseHeaders, "content-type");
+    const cls = classify({ url: details.url, contentType });
+    if (cls.kind === "unresolved") return;
+
+    addDetected(details.tabId, {
+      url: details.url,
+      contentType,
+      frameId: details.frameId,
+      source: "network",
+    }).catch(() => {});
+  },
+  { urls: ["<all_urls>"], types: OBSERVED_TYPES },
+  ["responseHeaders"]
+);
+
+function headerValue(headers, name) {
+  if (!headers) return "";
+  const h = headers.find((x) => x.name.toLowerCase() === name);
+  return h ? h.value || "" : "";
+}
+
+// ---------------------------------------------------------------------------
+// Offscreen document: exactly one, created on demand
+// ---------------------------------------------------------------------------
+
+let creating = null;
+
+async function hasOffscreen() {
+  if (chrome.runtime.getContexts) {
+    try {
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: ["OFFSCREEN_DOCUMENT"],
+        documentUrls: [chrome.runtime.getURL(OFFSCREEN_PATH)],
+      });
+      return contexts.length > 0;
+    } catch {
+      /* fall through to the ping probe */
+    }
+  }
+  try {
+    const r = await chrome.runtime.sendMessage({ type: "OFFSCREEN_PING" });
+    return !!(r && r.ok);
+  } catch {
+    return false;
+  }
+}
+
+async function ensureOffscreen() {
+  if (await hasOffscreen()) return true;
+  if (creating) {
+    await creating;
+    return hasOffscreen();
+  }
+  creating = chrome.offscreen
+    .createDocument({
+      url: OFFSCREEN_PATH,
+      reasons: ["BLOBS"],
+      justification: "Runs the download engine and creates blob URLs for chrome.downloads.",
+    })
+    .catch((e) => {
+      if (!/already exists|single offscreen/i.test(String(e))) throw e;
+    })
+    .finally(() => {
+      creating = null;
+    });
+  await creating;
+  return hasOffscreen();
+}
+
+async function sendToOffscreen(message) {
+  await ensureOffscreen();
+  return chrome.runtime.sendMessage(message);
+}
+
+// ---------------------------------------------------------------------------
+// Referer / Origin rewriting for hosts that demand them
+//
+// An MV3 fetch from an extension origin cannot set Referer or Origin. When a
+// media host rejects the request for that reason, the only supported fix is a
+// declarativeNetRequest *session* rule, scoped to that host and that job and
+// removed as soon as the job ends.
+// ---------------------------------------------------------------------------
+
+let nextRuleId = 1;
+
+async function addRefererRule(job) {
+  let origin, host;
+  try {
+    origin = new URL(job.pageUrl).origin;
+    host = new URL(job.url).hostname;
+  } catch {
+    return null;
+  }
+  if (!host || origin === "null") return null;
+
+  const ruleId = nextRuleId++;
+  const rule = {
+    id: ruleId,
+    priority: 1,
+    action: {
+      type: "modifyHeaders",
+      requestHeaders: [
+        { header: "Referer", operation: "set", value: origin + "/" },
+        { header: "Origin", operation: "set", value: origin },
+      ],
+    },
+    condition: {
+      requestDomains: [host],
+      resourceTypes: ["xmlhttprequest", "media", "other"],
+    },
+  };
+
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({ addRules: [rule] });
+  } catch {
+    return null;
+  }
+  await chrome.storage.session.set({ [DNR_PREFIX + job.id]: ruleId });
+  return ruleId;
+}
+
+async function removeRefererRule(jobId) {
+  const key = DNR_PREFIX + jobId;
+  const { [key]: ruleId } = await chrome.storage.session.get(key);
+  if (ruleId == null) return;
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
+  } catch {
+    /* already gone */
+  }
+  await chrome.storage.session.remove(key).catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Job lifecycle
+// ---------------------------------------------------------------------------
+
+/**
+ * The reason a live recording is refused, or null when it may start.
+ *
+ * Only HLS can be recorded live: this records by re-reading the playlist and
+ * appending the segments it has not seen yet, and DASH has no MPD tag that
+ * plays the same role. Refusing here is the difference between a clear message
+ * and a job that has to fail on its own.
+ */
+function liveRefusal(item) {
+  if (item.kind === KIND.HLS) return null;
+  if (item.kind === KIND.DASH) {
+    return "ضبط زنده برای DASH پشتیبانی نمیشود؛ فقط پخش زندهٔ HLS قابل ضبط است.";
+  }
+  return "این مورد پخش زنده نیست؛ ضبط زنده فقط برای جریان زندهٔ HLS ممکن است.";
+}
+
+async function startJob({ tabId, item, variant, mode }) {
+  const settings = await getSettings();
+
+  const live = mode === "live";
+  if (live) {
+    const refusal = liveRefusal(item);
+    if (refusal) return { ok: false, error: refusal };
+  }
+
+  const job = createJob({
+    itemId: item.id,
+    tabId,
+    pageUrl: item.pageUrl,
+    url: item.url,
+    kind: live ? "live" : item.kind,
+    title: item.title,
+    variant: variant || null,
+  });
+  job.concurrency = settings.concurrency;
+  // createJob only copies the fields the state machine knows about; the
+  // recording caps are ours to place. They ride on the job so a service-worker
+  // restart cannot lose them.
+  job.liveMaxSec = settings.liveMaxSec;
+  job.liveMaxBytes = settings.liveMaxBytes;
+  job.pollIntervalMs = settings.pollIntervalMs;
+
+  await saveJob(job);
+  broadcast({ type: "JOB_UPDATED", job });
+
+  try {
+    await sendToOffscreen({ type: "OFFSCREEN_START_JOB", job });
+  } catch (e) {
+    await updateJob(job.id, (j) =>
+      applyState(j, STATE.FAILED, {
+        error: { code: ERROR.NETWORK, message: `could not reach the downloader: ${e}` },
+        note: "could not reach the downloader",
+      })
+    );
+    broadcast({ type: "JOB_UPDATED", jobId: job.id });
+  }
+  return (await listJobs())[job.id];
+}
+
+/**
+ * Hand a job to the offscreen worker, and keep asking while it is still busy.
+ *
+ * The worker refuses a job whose previous run it still believes is alive, and
+ * its own ending — which clears that belief — trails the failure it just
+ * reported by a hair. Without a retry a requeued job would sit in `queued`
+ * forever, so the refusal is waited out instead of being taken as final.
+ *
+ * The wait is bounded but patient (0.4s + 0.8s + 1.6s + 2.4s ≈ 5.2s in four
+ * retries). A single 1.2s retry was not enough on a busy machine: an offscreen
+ * worker that is merging or finalising a large file, or whose timers are being
+ * throttled, can clear its flag later than that — and a refused handoff spends
+ * the job's one automatic expired-URL rescue, which leaves the download failed
+ * with no way back. Only "already running" is retried; every other refusal is
+ * an answer and is returned straight away.
+ */
+async function startOffscreenJob(job) {
+  let reply = await sendToOffscreen({ type: "OFFSCREEN_START_JOB", job });
+  for (const delay of [400, 800, 1600, 2400]) {
+    if (!(reply && reply.ok === false && reply.reason === "already running")) break;
+    await new Promise((r) => setTimeout(r, delay));
+    reply = await sendToOffscreen({ type: "OFFSCREEN_START_JOB", job });
+  }
+  return reply;
+}
+
+/**
+ * Fail a job whose retry never reached the worker, keeping the reason visible.
+ *
+ * Leaving it in `queued` — what both retry paths used to do when the handoff
+ * threw — is the worst of the options: a queued row shows no progress, no
+ * reason and no retry button, so the download silently disappears from the
+ * user's point of view while its partial file stays on disk. The original error
+ * is preferred over a generic network message, because the user's problem is
+ * still the old one.
+ */
+async function failStart(jobId, error, message) {
+  const next = await updateJob(jobId, (j) => {
+    if (!canTransition(j.state, STATE.FAILED)) return j;
+    return applyState(j, STATE.FAILED, {
+      error: error || { code: ERROR.NETWORK, message },
+      recovering: false,
+    });
+  });
+  if (next) broadcast({ type: "JOB_UPDATED", job: next });
+  return next;
+}
+
+/**
+ * Resume a job from its saved segment progress. The OPFS partial file is
+ * already on disk and completed segments are in job.segments, so the engine
+ * skips them: a segment is never fetched twice.
+ */
+async function resumeJob(jobId) {
+  const job = (await listJobs())[jobId];
+  if (!job) throw new Error("job not found");
+
+  // A live recording has no resumable state: its partial file is a growing
+  // recording, not a set of completed segments. Resuming would restart the
+  // recording, so say so instead of quietly writing a second copy.
+  if (job.kind === "live") {
+    return { ok: false, error: "ضبط زنده قابل ادامه نیست؛ یک ضبط تازه آغاز کنید." };
+  }
+
+  // Expired signature: re-detect on the tab first, so the retry uses a fresh URL
+  // instead of replaying the dead one. The question is asked of the job as it
+  // was *before* the requeue clears its error — asking afterwards (what this
+  // used to do) meant a cleared error always answered it and the refresh below
+  // could never run.
+  const fresh =
+    job.error && isExpiredUrlError(job.error.code) ? await refreshUrlForJob(job).catch(() => job) : job;
+
+  // A retry is a fresh decision by the user, so it gets the automatic
+  // expired-URL rescue once more: `recoverAttempts` counts claims, and without
+  // the reset a job that had already spent its single rescue could never come
+  // back from a rotated signature.
+  const queued =
+    (await updateJob(jobId, (j) =>
+      applyState(j, STATE.QUEUED, {
+        error: null,
+        note: "resuming...",
+        recoverAttempts: 0,
+        recovering: false,
+      })
+    )) || job;
+  broadcast({ type: "JOB_UPDATED", job: queued });
+
+  const run = fresh && fresh.url && fresh.url !== queued.url ? { ...queued, url: fresh.url } : queued;
+  try {
+    const reply = await startOffscreenJob(run);
+    if (reply && reply.ok === false) {
+      console.warn("[vg] retry was refused by the worker", reply.reason);
+      await failStart(jobId, job.error, `the downloader refused the retry: ${reply.reason || "unknown"}`);
+      return { ok: false, error: "شروع دوبارهٔ دانلود ممکن نشد؛ کمی بعد دوباره تلاش کنید." };
+    }
+  } catch (e) {
+    console.warn("[vg] retry could not be started", e);
+    await failStart(jobId, job.error, `could not reach the downloader: ${(e && e.message) || e}`);
+    return { ok: false, error: "ارتباط با موتور دانلود برقرار نشد؛ کمی بعد دوباره تلاش کنید." };
+  }
+  return (await listJobs())[jobId];
+}
+
+/** The origin and path of a URL — what has to match before we trust a refresh. */
+function urlPath(raw) {
+  try {
+    const u = new URL(raw);
+    return { origin: u.origin, path: u.pathname };
+  } catch {
+    return { origin: "", path: String(raw || "") };
+  }
+}
+
+/**
+ * Re-run detection on the job's tab and adopt a fresher URL — but only when the
+ * candidate is provably the same stream.
+ *
+ * A signed URL keeps its origin and path and rotates its query string, which is
+ * the only shape we accept. Matching on `kind` alone (what this used to do)
+ * means a page that plays two videos can hand job A the URL of video B: the
+ * download then succeeds and the user gets the wrong file, which is far worse
+ * than retrying a dead URL and reporting the real error. When no provable
+ * refresh exists the job keeps its URL and the retry runs against it, since the
+ * caller has already re-applied the Referer rule and the fresh cookies.
+ */
+async function refreshUrlForJob(job) {
+  if (job.tabId == null || job.tabId < 0) return job;
+  await rescanTab(job.tabId);
+  const after = await readScan(job.tabId);
+
+  const old = urlPath(job.url);
+  const fresh = after.items.find((i) => {
+    if (!i.url || i.url === job.url) return false;
+    const candidate = urlPath(i.url);
+    return candidate.path === old.path && candidate.origin === old.origin;
+  });
+  if (!fresh) {
+    // Nothing provably fresher: keep the URL we already have and say so, so the
+    // retry is reported against the address the user actually asked for.
+    return (await updateJob(job.id, (j) => ({ ...j, note: "no fresher URL found; retrying the same address" }))) || job;
+  }
+
+  return (
+    (await updateJob(job.id, (j) => ({ ...j, url: fresh.url, note: "URL refreshed from a fresh detection" }))) || job
+  );
+}
+
+/** A live recording carries kind "live"; older records may only carry `live`. */
+function isLiveJob(job) {
+  return !!job && (job.kind === "live" || job.live === true);
+}
+
+/**
+ * Stop a job.
+ *
+ * A normal download is cancelled: it stops where it is and parks in `paused`,
+ * and Resume picks the segments up again. A live recording is *not* pausable —
+ * there is nothing to resume later — so stopping it means "finish the file with
+ * what you have already recorded". That finish path lives in the worker
+ * (`verifying -> finalizing -> JOB_READY_TO_SAVE`), so the job must be left in a
+ * running state for it to land in `done`; forcing `paused` here used to strand
+ * the recording with its bytes on disk and no way to reach the file.
+ */
+async function cancelJob(jobId) {
+  const before = (await listJobs())[jobId];
+  try {
+    await sendToOffscreen({ type: "OFFSCREEN_CANCEL_JOB", jobId });
+  } catch {
+    /* nothing running */
+  }
+
+  if (before && isLiveJob(before) && isRunningJob(before)) {
+    const job = await updateJob(jobId, (j) => ({ ...j, stopping: true, note: "stopping the recording" }));
+    await removeRefererRule(jobId);
+    broadcast({ type: "JOB_UPDATED", jobId });
+    armStopWatchdog(jobId);
+    return job;
+  }
+
+  const job = await updateJob(jobId, (j) =>
+    canTransition(j.state, STATE.PAUSED) ? applyState(j, STATE.PAUSED, { note: "cancelled by user" }) : j
+  );
+  await removeRefererRule(jobId);
+  broadcast({ type: "JOB_UPDATED", jobId });
+  return job;
+}
+
+/** States in which a job still owns the downloader. */
+function isRunningJob(job) {
+  return ["queued", "resolving", "downloading", "verifying", "finalizing"].includes(job.state);
+}
+
+/**
+ * Backstop for the live-stop race: if the abort arrives before the recorder got
+ * far enough to have anything to finalize, the worker never emits a state
+ * change and the job would sit on "downloading" forever. Eight seconds is far
+ * longer than the graceful stop takes on any run we have measured.
+ */
+function armStopWatchdog(jobId) {
+  setTimeout(async () => {
+    try {
+      const job = (await listJobs())[jobId];
+      if (!job || !job.stopping || !isRunningJob(job)) return;
+      await updateJob(jobId, (j) =>
+        applyState(j, STATE.INTERRUPTED, { stopping: false, note: "stopped before anything could be saved" })
+      );
+      broadcast({ type: "JOB_UPDATED", jobId });
+    } catch {
+      /* the record may have been deleted meanwhile */
+    }
+  }, STOP_GRACE_MS);
+}
+
+/**
+ * Reconcile persisted jobs with reality. Runs on startup, install, update and
+ * every wake-up. This is what turns a job killed with the browser into
+ * `interrupted` (with Resume) instead of leaving it stuck on "downloading".
+ */
+async function reconcileJobs() {
+  const jobs = await listJobs();
+  const changed = [];
+
+  let live = [];
+  let offscreenAlive = true;
+  try {
+    const r = await chrome.runtime.sendMessage({ type: "OFFSCREEN_ACTIVE_JOBS" });
+    if (r && Array.isArray(r.jobs)) live = r.jobs;
+    else offscreenAlive = false;
+  } catch {
+    // No offscreen document => nothing is running, so no job is in its window.
+    offscreenAlive = false;
+  }
+
+  for (const job of Object.values(jobs)) {
+    if (!RUNNING_STATES.includes(job.state)) continue;
+    if (live.includes(job.id)) continue;
+    // A missing offscreen document settles it immediately: nothing can be
+    // running. The grace window only applies when one exists but has not
+    // registered this job yet.
+    if (offscreenAlive && Date.now() - (job.updatedAt || job.createdAt || 0) < RECONCILE_GRACE_MS) continue;
+    await updateJob(job.id, (j) =>
+      applyState(j, STATE.INTERRUPTED, {
+        // A recording cannot be continued mid-file, so do not promise a Resume
+        // that the refusal in resumeJob() would then have to take back.
+        note:
+          j.kind === "live"
+            ? "the extension stopped while this recording was running — a recording cannot be continued, start a new one"
+            : "the extension stopped while this job was running — Resume continues from the saved progress",
+      })
+    );
+    changed.push(job.id);
+  }
+
+  // A job sitting in `finalizing` whose browser download was interrupted.
+  for (const job of Object.values(jobs)) {
+    if (job.state !== STATE.FINALIZING || !job.downloadId) continue;
+    try {
+      const [dl] = await chrome.downloads.search({ id: job.downloadId });
+      if (dl && dl.state === "interrupted") {
+        await updateJob(job.id, (j) =>
+          applyState(j, STATE.FAILED, {
+            error: { code: ERROR.NETWORK, message: "the browser interrupted the save" },
+            note: "the browser interrupted the save",
+          })
+        );
+        changed.push(job.id);
+      }
+    } catch {
+      /* downloads API unavailable */
+    }
+  }
+
+  for (const id of changed) broadcast({ type: "JOB_UPDATED", jobId: id });
+  return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Download handoff: blob URL (created in the offscreen doc) -> chrome.downloads
+// ---------------------------------------------------------------------------
+
+const blobUrls = new Map(); // downloadId -> { blobUrl, jobId }
+
+async function saveFromOffscreen({ jobId, blobUrl, filename, bytes, format }) {
+  const settings = await getSettings();
+  const sub = sanitizeSubfolder(settings.subfolder);
+  const path = sub ? `${sub}/${filename}` : filename;
+
+  let downloadId;
+  try {
+    downloadId = await chrome.downloads.download({
+      url: blobUrl,
+      filename: path,
+      saveAs: false,
+      conflictAction: "uniquify",
+    });
+  } catch (e) {
+    try {
+      await chrome.runtime.sendMessage({ type: "OFFSCREEN_RELEASE_BLOB", blobUrl });
+    } catch {
+      /* the doc may be gone; the blob dies with it */
+    }
+    throw e;
+  }
+
+  blobUrls.set(downloadId, { blobUrl, jobId });
+
+  await updateJob(jobId, (j) => ({
+    ...j,
+    downloadId,
+    filename: path,
+    bytes: bytes || j.bytes,
+    format: format || j.format,
+  }));
+  broadcast({ type: "JOB_UPDATED", jobId });
+  return downloadId;
+}
+
+chrome.downloads.onChanged.addListener(async (delta) => {
+  const rec = blobUrls.get(delta.id);
+  if (!rec || !delta.state) return;
+  const state = delta.state.current;
+  if (state !== "complete" && state !== "interrupted") return;
+
+  blobUrls.delete(delta.id);
+  await removeRefererRule(rec.jobId);
+
+  if (state === "complete") {
+    let filePath = "";
+    try {
+      const [dl] = await chrome.downloads.search({ id: delta.id });
+      filePath = dl ? dl.filename : "";
+    } catch {
+      /* ignore */
+    }
+    await updateJob(rec.jobId, (j) => {
+      const patch = {
+        error: null,
+        note: "",
+        stopping: false,
+        output: { path: filePath, format: j.format, size: j.bytes },
+      };
+      // The browser says the file is on disk, so `done` is the truth. Usually the
+      // job is already `finalizing` and the state machine agrees; a stop that
+      // landed in `interrupted` first (the watchdog fired late) would otherwise
+      // be refused and leave a finished file recorded as a failure.
+      if (canTransition(j.state, STATE.DONE)) return applyState(j, STATE.DONE, patch);
+      return {
+        ...j,
+        ...patch,
+        state: STATE.DONE,
+        updatedAt: Date.now(),
+        history: [...(j.history || []), { state: STATE.DONE, at: Date.now(), note: "saved by the browser" }],
+      };
+    });
+    // The OPFS copy is KEPT: the side panel plays a finished download straight
+    // from it (URL.createObjectURL inside the panel), which is what the brief
+    // asks for. It is removed when the job is deleted, when history is cleared,
+    // or by the sweep below once the copy stops being one of the newest.
+    await sweepFiles();
+  } else {
+    await updateJob(rec.jobId, (j) =>
+      applyState(j, STATE.FAILED, {
+        error: { code: ERROR.NETWORK, message: "the browser interrupted the save" },
+        note: "the browser interrupted the save",
+      })
+    );
+  }
+
+  try {
+    await chrome.runtime.sendMessage({ type: "OFFSCREEN_RELEASE_BLOB", blobUrl: rec.blobUrl });
+  } catch {
+    try {
+      URL.revokeObjectURL(rec.blobUrl);
+    } catch {
+      /* ignore */
+    }
+  }
+  broadcast({ type: "JOB_UPDATED", jobId: rec.jobId });
+});
+
+// ---------------------------------------------------------------------------
+// Detection orchestration
+// ---------------------------------------------------------------------------
+
+/** Ask every frame of a tab to scan. Explicit action only — never polled. */
+async function rescanTab(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ["content/detect.js"],
+    });
+  } catch {
+    // Restricted pages (chrome://, the Web Store) refuse injection. The
+    // declared content script may still be present, so we try messaging next.
+  }
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: "SCAN_NOW" });
+  } catch {
+    /* no receiver in this tab */
+  }
+}
+
+// A new document in a tab invalidates the previous list.
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
+  if (changeInfo.status !== "loading") return;
+  try {
+    await chrome.storage.session.remove(SCAN_PREFIX + tabId);
+    await chrome.action.setBadgeText({ tabId, text: "" });
+  } catch {
+    /* tab closed */
+  }
+  broadcast({ type: "SCAN_UPDATED", tabId, items: [], pageUrl: "", updatedAt: Date.now() });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.storage.session.remove(SCAN_PREFIX + tabId).catch(() => {});
+});
+
+// ---------------------------------------------------------------------------
+// Progress from the offscreen document
+// ---------------------------------------------------------------------------
+
+async function handleProgress(msg) {
+  const { jobId } = msg;
+  if (!jobId) return null;
+  if (!(await listJobs())[jobId]) return null;
+
+  const updated = await updateJob(jobId, (j) => {
+    let next = { ...j };
+    if (msg.note !== undefined) next.note = msg.note;
+    if (msg.planFormat) next.format = msg.planFormat;
+    if (msg.variant) next.variant = msg.variant;
+    if (Array.isArray(msg.variants) && msg.variants.length) next.variants = msg.variants;
+    if (typeof msg.duration === "number") next.duration = msg.duration;
+    if (msg.error !== undefined) next.error = msg.error;
+    // Live recording facts. The worker emits these for a recording and never
+    // for a VOD job, so a VOD job simply keeps its defaults.
+    if (msg.live !== undefined) next.live = !!msg.live;
+    if (typeof msg.recordedSec === "number") next.recordedSec = msg.recordedSec;
+    if (msg.stopReason !== undefined) next.stopReason = msg.stopReason;
+    if (msg.mergeSkipped !== undefined) next.mergeSkipped = msg.mergeSkipped;
+    if (msg.mergeFailed !== undefined) next.mergeFailed = msg.mergeFailed;
+
+    const p = { ...(next.progress || {}) };
+    if (typeof msg.segmentsDone === "number") p.segmentsDone = msg.segmentsDone;
+    if (typeof msg.segmentsTotal === "number") p.segmentsTotal = msg.segmentsTotal;
+    if (typeof msg.bytes === "number") p.bytesReceived = msg.bytes;
+    if (typeof msg.bytesTotal === "number") p.bytesTotal = msg.bytesTotal;
+    if (p.segmentsTotal > 0) p.percent = Math.min(100, Math.round((p.segmentsDone / p.segmentsTotal) * 100));
+    else if (p.bytesTotal > 0) p.percent = Math.min(100, Math.round((p.bytesReceived / p.bytesTotal) * 100));
+    next.progress = p;
+
+    if (msg.state) next = applyState(next, msg.state, {});
+    // The expired-URL rescue is claimed by this very write, not by a second one.
+    return claimExpiredUrlRecovery(j, next);
+  });
+
+  // Auto-recovery for an expired signed URL, exactly once per job:
+  //   1. a Referer/Origin rule for the media host (many CDNs need one)
+  //   2. re-run detection so the retry uses a fresh URL
+  //   3. resume from the failed segment, never from zero
+  //
+  // The claim is already in storage: it rides on the failure write above, before
+  // the broadcast below. Claiming in a *second* write left a window in which the
+  // job was a plain dead `failed` — a rescuing job that the panel, or anything
+  // polling storage, could read as finished with the old 403 still attached.
+  const recovery = updated && updated.recovering ? updated : null;
+
+  broadcast({ type: "JOB_UPDATED", jobId });
+
+  if (recovery) await runExpiredUrlRecovery(recovery);
+
+  return updated;
+}
+
+/**
+ * The one-shot rescue claim for an expired signed URL, applied *inside* the
+ * write that records the failure (`previous` is the job as it was stored before
+ * it).
+ *
+ * The counter is incremented, never merely set. The old guard returned the
+ * *unchanged* job for an already-claimed one, and the caller's
+ * `recoverAttempts !== 1` test then read that stale 1 as a fresh claim: the
+ * "exactly once" rescue became an unbounded retry loop in which a dead URL
+ * re-ran twice a second for as long as the panel was open, rewriting the job —
+ * and its growing history — to storage on every cycle.
+ *
+ * `recovering` is the flag the panel shows its «بازیابی نشانی» state for. It is
+ * raised only by a claim that is actually honoured, and cleared by the requeue
+ * (or by a refused start), so a spent rescue never keeps a row waiting.
+ */
+function claimExpiredUrlRecovery(previous, next) {
+  if (next.state !== STATE.FAILED || next.recovering) return next;
+  if (!next.error || !isExpiredUrlError(next.error.code)) return next;
+  if (previous.recoverAttempts) return next;
+  return {
+    ...next,
+    recoverAttempts: 1,
+    recovering: true,
+    note: "URL expired, re-detecting and retrying",
+  };
+}
+
+/** Run the recovery claimed by `claimExpiredUrlRecovery`. */
+async function runExpiredUrlRecovery(job) {
+  await addRefererRule(job);
+  broadcast({ type: "JOB_UPDATED", jobId: job.id });
+
+  // Re-detection is best effort. When it fails the retry still goes out with
+  // the address we already have: swallowing the error here used to strand the
+  // job in `failed` with no trace of why the retry never happened.
+  let address = job.url;
+  try {
+    const fresh = await refreshUrlForJob(job);
+    if (fresh && fresh.url) address = fresh.url;
+  } catch (err) {
+    console.warn("[vg] re-detection before retry failed", err);
+  }
+
+  try {
+    const requeued = await updateJob(job.id, (j) =>
+      applyState(j, STATE.QUEUED, {
+        error: null,
+        note: "retrying after re-detection",
+        recovering: false,
+      })
+    );
+    if (!requeued || requeued.state !== STATE.QUEUED) {
+      console.warn("[vg] expired-URL recovery could not requeue", job.id, requeued && requeued.state);
+      return;
+    }
+    const toRun = address !== job.url ? { ...requeued, url: address } : requeued;
+    const started = await startOffscreenJob(toRun);
+    if (started && started.ok === false) {
+      console.warn("[vg] expired-URL retry was refused by the worker", started.reason);
+      await failStart(job.id, job.error, `the downloader refused the retry: ${started.reason || "unknown"}`);
+    }
+  } catch (err) {
+    console.warn("[vg] expired-URL retry could not be started", err);
+    await failStart(job.id, job.error, `could not reach the downloader: ${(err && err.message) || err}`);
+  }
+  broadcast({ type: "JOB_UPDATED", jobId: job.id });
+}
+
+// ---------------------------------------------------------------------------
+// Message router
+// ---------------------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || !msg.type) return false;
+
+  const senderTab = sender.tab ? sender.tab.id : -1;
+  const frameId = sender.frameId ?? 0;
+
+  switch (msg.type) {
+    case "DETECTED": {
+      const tabId = senderTab >= 0 ? senderTab : msg.tabId;
+      if (tabId == null || tabId < 0) {
+        sendResponse({ ok: false, error: "no tab" });
+        return true;
+      }
+      addDetected(tabId, { ...msg, frameId }).then(
+        (item) => sendResponse({ ok: true, id: item && item.id }),
+        (e) => sendResponse({ ok: false, error: String(e) })
+      );
+      return true;
+    }
+
+    case "DRM_SIGNAL": {
+      const tabId = senderTab >= 0 ? senderTab : msg.tabId;
+      markDrm(tabId, msg).then(
+        () => sendResponse({ ok: true }),
+        () => sendResponse({ ok: false })
+      );
+      return true;
+    }
+
+    case "GET_SCAN": {
+      readScan(msg.tabId).then(
+        (s) => sendResponse(s),
+        () => sendResponse({ items: [], updatedAt: 0 })
+      );
+      return true;
+    }
+
+    case "RESCAN": {
+      rescanTab(msg.tabId).then(
+        () => sendResponse({ ok: true }),
+        (e) => sendResponse({ ok: false, error: String(e) })
+      );
+      return true;
+    }
+
+    case "GET_JOBS": {
+      listJobs().then(
+        (jobs) => sendResponse({ jobs: Object.values(jobs).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)) }),
+        () => sendResponse({ jobs: [] })
+      );
+      return true;
+    }
+
+    // The content script cannot import core/classify.mjs, so it keeps a copy of
+    // the extension lists and asks for the canonical ones here. This is what
+    // makes the three files structurally identical instead of accidentally so:
+    // content/detect.js rebuilds its regexes from this reply.
+    case "MEDIA_EXTENSIONS": {
+      sendResponse({
+        ok: true,
+        hls: [...HLS_EXTENSIONS],
+        dash: [...DASH_EXTENSIONS],
+        direct: [...DIRECT_EXTENSIONS],
+      });
+      return false;
+    }
+
+    case "GET_SETTINGS": {
+      getSettings().then(
+        (s) => sendResponse(s),
+        () => sendResponse(DEFAULTS)
+      );
+      return true;
+    }
+
+    case "SET_SETTINGS": {
+      (async () => {
+        const next = { ...(await getSettings()), ...(msg.settings || {}) };
+        await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+        sendResponse(next);
+      })();
+      return true;
+    }
+
+    // ---- variant listing, resolved in the offscreen document --------------
+    case "LIST_VARIANTS": {
+      sendToOffscreen({ type: "OFFSCREEN_LIST_VARIANTS", url: msg.url }).then(
+        (r) => sendResponse(r || { ok: false, error: "no response" }),
+        (e) => sendResponse({ ok: false, error: String(e) })
+      );
+      return true;
+    }
+
+    // ---- job control -----------------------------------------------------
+    case "START_JOB": {
+      startJob(msg).then(
+        // startJob answers refusals itself ({ok:false,...}), so pass its answer
+        // through untouched rather than wrapping it as a success.
+        (job) => sendResponse(job && job.ok === false ? job : { ok: true, job }),
+        (e) => sendResponse({ ok: false, error: (e && e.message) || String(e) })
+      );
+      return true;
+    }
+
+    case "RESUME_JOB": {
+      resumeJob(msg.jobId).then(
+        (job) => sendResponse(job && job.ok === false ? job : { ok: true, job }),
+        (e) => sendResponse({ ok: false, error: (e && e.message) || String(e) })
+      );
+      return true;
+    }
+
+    case "CANCEL_JOB": {
+      cancelJob(msg.jobId).then(
+        () => sendResponse({ ok: true }),
+        (e) => sendResponse({ ok: false, error: String(e) })
+      );
+      return true;
+    }
+
+    case "DELETE_JOB": {
+      // Defence in depth: the panel hides «حذف از فهرست» while a job runs, but a
+      // stale panel or a race could still ask. Deleting a running record would
+      // strand the offscreen download — the bytes land on disk with no row left
+      // to show them — so the request is refused until the job is stopped.
+      listJobs()
+        .then((jobs) => {
+          const existing = jobs[String(msg.jobId)];
+          if (existing && RUNNING_STATES.includes(existing.state)) return { refused: true };
+          return removeRefererRule(msg.jobId)
+            .then(() =>
+              withJobs((jobs) => {
+                const id = String(msg.jobId);
+                delete jobs[id];
+                return [id];
+              })
+            )
+            .then((dropped) => removeJobFiles(dropped))
+            .then(() => ({}));
+        })
+        .then((res) => {
+          if (res && res.refused) {
+            sendResponse({ ok: false, error: "این دانلود در جریان است؛ اول متوقفش کنید." });
+            return;
+          }
+          broadcast({ type: "JOBS_CHANGED" });
+          sendResponse({ ok: true });
+        })
+        .catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
+      return true;
+    }
+
+    case "CLEAR_HISTORY": {
+      withJobs((jobs) => {
+        const dropped = [];
+        for (const j of Object.values(jobs)) {
+          if (FINISHED_STATES.includes(j.state)) {
+            dropped.push(j.id);
+            delete jobs[j.id];
+          }
+        }
+        return dropped;
+      })
+        .then((dropped) => removeJobFiles(dropped))
+        .then(() => {
+          broadcast({ type: "JOBS_CHANGED" });
+          sendResponse({ ok: true });
+        });
+      return true;
+    }
+
+    // ---- offscreen -> service worker -------------------------------------
+    case "OFFSCREEN_READY": {
+      reconcileJobs().catch(() => {});
+      sweepFiles().catch(() => {});
+      sendResponse({ ok: true });
+      return true;
+    }
+
+    case "JOB_PROGRESS": {
+      handleProgress(msg).then(
+        () => sendResponse({ ok: true }),
+        () => sendResponse({ ok: false })
+      );
+      return true;
+    }
+
+    case "JOB_SEGMENT_DONE": {
+      updateJob(msg.jobId, (j) => ({
+        ...j,
+        segments: { ...(j.segments || {}), [msg.index]: { done: true, at: Date.now() } },
+        progress: {
+          ...j.progress,
+          segmentsDone: msg.segmentsDone,
+          segmentsTotal: msg.segmentsTotal,
+          percent:
+            msg.segmentsTotal > 0 ? Math.min(100, Math.round((msg.segmentsDone / msg.segmentsTotal) * 100)) : 0,
+        },
+      })).then(
+        () => {
+          broadcast({ type: "JOB_UPDATED", jobId: msg.jobId });
+          sendResponse({ ok: true });
+        },
+        () => sendResponse({ ok: false })
+      );
+      return true;
+    }
+
+    case "JOB_READY_TO_SAVE": {
+      saveFromOffscreen(msg).then(
+        (id) => sendResponse({ ok: true, downloadId: id }),
+        async (e) => {
+          await updateJob(msg.jobId, (j) =>
+            applyState(j, STATE.FAILED, {
+              error: { code: ERROR.UNSUPPORTED_FORMAT, message: `could not save: ${(e && e.message) || e}` },
+              note: "could not hand the file to the browser",
+            })
+          );
+          broadcast({ type: "JOB_UPDATED", jobId: msg.jobId });
+          sendResponse({ ok: false, error: String(e) });
+        }
+      );
+      return true;
+    }
+
+    // The offscreen document tells us a job has ended so its DNR rule can be
+    // removed. Nothing else to persist: JOB_PROGRESS already carried the state.
+    case "JOB_ENDED": {
+      removeRefererRule(msg.jobId).then(
+        () => sendResponse({ ok: true }),
+        () => sendResponse({ ok: false })
+      );
+      return true;
+    }
+
+    default:
+      return false;
+  }
+});
+
+/** Attach a DRM reason to the matching item, or to every item in the tab. */
+async function markDrm(tabId, msg) {
+  const scan = await readScan(tabId);
+  const normalized = msg.url ? normalizeUrl(msg.url) : "";
+  let touched = false;
+  for (const item of scan.items) {
+    if (normalized && item.normalized !== normalized) continue;
+    item.drm = { code: ERROR.DRM, message: `unsupported: DRM (${msg.reason})`, reason: msg.reason };
+    item.status = "unsupported";
+    touched = true;
+  }
+  if (touched) await writeScan(tabId, scan);
+}
+
+// ---------------------------------------------------------------------------
+// Startup / install / wake
+// ---------------------------------------------------------------------------
+
+async function boot() {
+  try {
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+  } catch {
+    /* older builds */
+  }
+  setupContextMenu();
+  await reconcileJobs().catch(() => {});
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  boot();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  boot().then(() => ensureOffscreen().catch(() => {}));
+});
+
+// Chrome re-runs this module body on every service-worker start, so a plain
+// call here is the "every wake-up" reconciliation.
+boot();
+
+// ---------------------------------------------------------------------------
+// Context menu
+// ---------------------------------------------------------------------------
+
+const MENU_ID = "np-vg-open-panel";
+
+function setupContextMenu() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: MENU_ID,
+      title: "Open Video Grabber panel",
+      contexts: ["page", "video", "audio", "link"],
+    });
+  });
+}
+
+chrome.contextMenus.onClicked.addListener(async (_info, tab) => {
+  if (!tab) return;
+  try {
+    await chrome.sidePanel.open({ tabId: tab.id });
+  } catch {
+    /* sidePanel.open needs a user gesture; this click is one */
+  }
+});

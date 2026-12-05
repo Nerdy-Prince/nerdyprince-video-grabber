@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>MSE blob player</title></head>
+<body style="font:14px sans-serif;background:#111;color:#ddd">
+  <h1>MediaSource (blob:) player</h1>
+  <p>
+    This player fetches an MP4 itself and feeds it through MediaSource, so
+    <code>video.src</code> is a <code>blob:</code> URL that can never be handed to
+    the downloader. The extension must resolve the real source from the network
+    requests it observed for this tab instead — and must never offer the blob URL.
+  </p>
+  <video id="v" controls width="480"></video>
+
+  <script>
+    // A deliberately small, honest MSE player: fetch the MP4, append it to a
+    // SourceBuffer, and attach the resulting blob: URL to the element.
+    (async function () {
+      const v = document.getElementById('v');
+      const src = '/direct/sample.mp4';
+
+      if (!window.MediaSource) {
+        v.src = src; // environment without MSE: fall back to a direct src
+        return;
+      }
+
+      const ms = new MediaSource();
+      v.src = URL.createObjectURL(ms); // <- the blob: URL the extension must ignore
+
+      ms.addEventListener('sourceopen', async () => {
+        try {
+          const sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42c01e"');
+          const buf = await (await fetch(src)).arrayBuffer();
+          const append = () => { if (!sb.updating) sb.appendBuffer(buf); };
+          sb.addEventListener('updateend', () => {
+            if (ms.readyState === 'open') {
+              try { ms.endOfStream(); } catch (e) {}
+            }
+          });
+          append();
+        } catch (e) {
+          console.error('MSE setup failed:', e);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

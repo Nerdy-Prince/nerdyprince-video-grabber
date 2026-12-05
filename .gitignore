@@ -1,0 +1,15 @@
+node_modules/
+*.log
+.tmp/
+tests/fixtures/
+tests/.server-log.jsonl
+
+# Chrome-generated artifact for unpacked extensions
+_metadata/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

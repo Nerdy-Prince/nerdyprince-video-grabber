@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Video Grabber — downloader</title>
+</head>
+<body>
+  <!--
+    The offscreen document exists only to host the download engine. It has no
+    UI and is never shown. All its work is driven by messages from the service
+    worker; its results go back the same way.
+  -->
+  <script type="module" src="worker.mjs"></script>
+</body>
+</html>

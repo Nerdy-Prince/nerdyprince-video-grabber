@@ -1,0 +1,962 @@
+// ---------------------------------------------------------------------------
+// Download engine.
+//
+// Runs in the extension's OFFSCREEN document (and, unchanged, in Node during
+// the acceptance tests). It owns no UI state: what it knows arrives in a plan,
+// and what it learns leaves through callbacks.
+//
+// Rules that come straight from the brief:
+//  * Segments stream into storage as they arrive — a whole video never lives
+//    in memory.
+//  * Up to N segments are fetched in parallel but written in index order.
+//  * Attachments (EXT-X-MAP init segment, AES key) are fetched once.
+//  * A segment already marked complete is never fetched again: that is what
+//    makes Resume cheap after an interruption.
+//  * Every failure exits with a taxonomy code, never silently.
+//
+// `store` abstracts the output sink so the same code writes to OPFS in the
+// extension and to disk in Node:
+//   store.open(name) -> handle
+//   handle: { write(writeId, offset, bytes), append(bytes), size, close() }
+// `writeId` may be a segment index (HLS) or "direct" (single stream). The sink
+// decides how to place writes; it never learns what a "segment" means.
+// ---------------------------------------------------------------------------
+
+import { parsePlaylist, classifyCodecs, trackKind, defaultAudioRendition, TRACK } from "./hls.mjs";
+import { pickBestVariant, hlsDrmReasons } from "./classify.mjs";
+import { segmentIv, decryptAes128 } from "./crypto.mjs";
+import { verifyOutput } from "./verify.mjs";
+import { errorCodeForStatus, ERROR, JobError } from "./job.mjs";
+import { fetchWithTimeout, RETRY_DEFAULTS } from "./retry.mjs";
+import { muxTracks, extractSamples, parseTracks, HANDLER } from "./mp4.mjs";
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// HTTP with the brief's retry policy
+// ---------------------------------------------------------------------------
+
+/**
+ * Fetch with a hard timeout, up to `maxRetries` retries, exponential backoff
+ * with jitter, and Retry-After honoured on 429/503.
+ *
+ * @param {string} url
+ * @param {object} opts { maxRetries, timeoutMs, baseDelayMs, random, sleep,
+ *                        signal, headers, onRetry, fetchImpl }
+ * @returns {Promise<Response>} a successful response
+ * @throws {JobError} with a taxonomy code
+ */
+export async function request(url, opts = {}) {
+  const cfg = {
+    maxRetries: opts.maxRetries ?? RETRY_DEFAULTS.maxRetries,
+    timeoutMs: opts.timeoutMs ?? RETRY_DEFAULTS.timeoutMs,
+    baseDelayMs: opts.baseDelayMs ?? RETRY_DEFAULTS.baseDelayMs,
+    random: opts.random || Math.random,
+    sleep: opts.sleep || sleep,
+    signal: opts.signal,
+    headers: opts.headers || {},
+    onRetry: opts.onRetry || (() => {}),
+    fetchImpl: opts.fetchImpl || fetch,
+  };
+
+  for (let attempt = 1; ; attempt++) {
+    if (cfg.signal && cfg.signal.aborted) throw cancelled();
+
+    let res;
+    try {
+      res = await fetchWithTimeout(
+        url,
+        { method: "GET", headers: cfg.headers, cache: "no-store", signal: cfg.signal },
+        cfg.timeoutMs,
+        cfg.fetchImpl
+      );
+    } catch (e) {
+      // A timeout and an explicit cancellation both surface as AbortError on
+      // the underlying request; only the former is retryable, so tell them
+      // apart by whether *our* signal fired.
+      // (fetchWithTimeout reports its own abort as TimeoutError/TIMEOUT.)
+      const timedOut = e && (e.code === ERROR.TIMEOUT || e.name === "TimeoutError" || e.name === "AbortError");
+      const externallyAborted = cfg.signal && cfg.signal.aborted;
+      if (timedOut) {
+        if (externallyAborted) throw cancelled();
+        const timeout = new JobError(ERROR.TIMEOUT, `timed out after ${cfg.timeoutMs}ms`, { url });
+        if (attempt > cfg.maxRetries) throw timeout;
+        const delay = backoff(cfg, attempt);
+        cfg.onRetry(attempt, delay, ERROR.TIMEOUT);
+        await cfg.sleep(delay);
+        continue;
+      }
+      const err = new JobError(ERROR.NETWORK, `network error: ${(e && e.message) || e}`, { url });
+      if (attempt > cfg.maxRetries) throw err;
+      const delay = backoff(cfg, attempt);
+      cfg.onRetry(attempt, delay, ERROR.NETWORK);
+      await cfg.sleep(delay);
+      continue;
+    }
+
+    if (res.ok) return res;
+
+    const code = errorCodeForStatus(res.status);
+    const err = new JobError(code, `HTTP ${res.status} for ${url}`, { url, status: res.status });
+
+    // Retry-After is authoritative on 429/503 when present.
+    let delay = null;
+    if (res.status === 429 || res.status === 503) {
+      const ra = parseInt(res.headers.get("retry-after"), 10);
+      if (Number.isFinite(ra)) delay = Math.min(ra * 1000, RETRY_DEFAULTS.maxDelayMs);
+    }
+
+    const transient = res.status === 408 || res.status === 429 || (res.status >= 500 && res.status < 600);
+    if (!transient || attempt > cfg.maxRetries) throw err;
+
+    const wait = delay != null ? delay : backoff(cfg, attempt);
+    cfg.onRetry(attempt, wait, code);
+    await cfg.sleep(wait);
+  }
+}
+
+function cancelled() {
+  const e = new JobError(ERROR.CANCELLED, "cancelled");
+  e.name = "AbortError";
+  return e;
+}
+
+function backoff(cfg, attempt) {
+  const cap = Math.min(RETRY_DEFAULTS.maxDelayMs, cfg.baseDelayMs * 2 ** (attempt - 1));
+  return Math.max(1, Math.floor(cfg.random() * cap));
+}
+
+/** Read a whole body, enforcing a sane ceiling so a wrong URL cannot OOM us. */
+async function readAll(res, limit = 64 * 1024 * 1024) {
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > limit) throw new JobError(ERROR.UNSUPPORTED_FORMAT, `response larger than ${limit} bytes`);
+  return new Uint8Array(buf);
+}
+
+// ---------------------------------------------------------------------------
+// HLS: resolve a playlist into an executable plan
+// ---------------------------------------------------------------------------
+
+/**
+ * Resolve an HLS playlist into an executable plan.
+ *
+ * The plan describes CONTAINERS (`format`: mp4 = fMP4, ts = MPEG-TS) and
+ * CONTENT (`kind`: video | audio) separately, because they are independent: an
+ * audio-only fMP4 stream is an mp4 container holding no video, and mislabeling
+ * it is what makes a finished download look broken in the panel.
+ *
+ * A master that keeps its audio in a separate rendition group yields a plan
+ * with `audio` set. Both tracks are then downloaded and remuxed into one file.
+ * A master whose variant already carries audio yields a single track and is
+ * written through byte-for-byte, exactly as before.
+ *
+ * Live playlists (no EXT-X-ENDLIST) no longer fail here: the plan carries
+ * `live: true` and the caller decides between recording and refusing.
+ *
+ * @returns {Promise<object>} plan
+ * @throws {JobError} DRM | UNSUPPORTED_FORMAT | HTTP_* | KEY_FETCH_FAILED
+ */
+export async function resolveHls(playlistUrl, opts = {}) {
+  const text = (u) => request(u, opts).then((r) => r.text());
+
+  const firstText = await text(playlistUrl);
+  const first = parsePlaylist(firstText, playlistUrl);
+
+  // A media playlist on its own: it is its own variant, with no master to
+  // consult for codecs, so what it holds is decided from the bytes at the end.
+  if (first.type !== "master") {
+    return finishPlan({ variant: null, master: null, media: first, opts });
+  }
+
+  if (!first.variants.length) {
+    throw new JobError(ERROR.UNSUPPORTED_FORMAT, "master playlist declares no variants");
+  }
+
+  // Check the master's own DRM markers before spending a request elsewhere.
+  const masterDrm = hlsDrmReasons(first);
+  if (masterDrm.length) throw new JobError(ERROR.DRM, `unsupported: DRM (${masterDrm.join("; ")})`, { reasons: masterDrm });
+
+  const kind = trackKind(first);
+  const variant = opts.variant
+    ? matchVariant(first.variants, opts.variant) || pickBestVariant(first.variants)
+    : pickBestVariant(first.variants);
+
+  const media = parsePlaylist(await text(variant.uri), variant.uri);
+  if (media.type === "master") {
+    throw new JobError(ERROR.UNSUPPORTED_FORMAT, "nested master playlists are not supported");
+  }
+
+  // A separate audio rendition is only worth a second track when the chosen
+  // variant does not already carry audio. `videoOnly` comes from the CODECS
+  // attribute; without CODECS we fall back to the presence of an AUDIO group,
+  // which is the only other thing the master tells us.
+  let audioMedia = null;
+  let audioVariant = null;
+  if (kind !== TRACK.AUDIO) {
+    const codecs = classifyCodecs(variant.codecs);
+    const splitAudio = codecs.videoOnly || (!codecs.known && !!variant.audioGroup);
+    if (splitAudio) {
+      const rendition = defaultAudioRendition(first, variant);
+      if (rendition) {
+        const parsed = parsePlaylist(await text(rendition.uri), rendition.uri);
+        if (parsed.type === "master") {
+          throw new JobError(ERROR.UNSUPPORTED_FORMAT, "nested master playlists are not supported");
+        }
+        audioMedia = parsed;
+        audioVariant = rendition;
+      }
+    }
+  }
+
+  return finishPlan({ variant, master: first, media, audioMedia, audioVariant, kind, opts });
+}
+
+/**
+ * Shared tail: DRM/shape checks, key fetching, plan assembly.
+ * Kept in one place so the master, media and audio routes cannot drift apart.
+ */
+async function finishPlan({ variant, master, media, audioMedia = null, audioVariant = null, kind = null, opts = {} }) {
+  if (!media.segments.length) {
+    throw new JobError(ERROR.UNSUPPORTED_FORMAT, "playlist contains no segments");
+  }
+  if (media.segments.some((s) => s.byteRange)) {
+    throw new JobError(ERROR.UNSUPPORTED_FORMAT, "unsupported: EXT-X-BYTERANGE playlists");
+  }
+  if (audioMedia && audioMedia.segments.some((s) => s.byteRange)) {
+    throw new JobError(ERROR.UNSUPPORTED_FORMAT, "unsupported: EXT-X-BYTERANGE playlists");
+  }
+
+  const drm = hlsDrmReasons(media);
+  if (drm.length) throw new JobError(ERROR.DRM, `unsupported: DRM (${drm.join("; ")})`, { reasons: drm });
+  if (audioMedia) {
+    const adrm = hlsDrmReasons(audioMedia);
+    if (adrm.length) throw new JobError(ERROR.DRM, `unsupported: DRM (${adrm.join("; ")})`, { reasons: adrm });
+  }
+
+  // The declared kind is a hint; a media playlist that arrived on its own has
+  // no codecs to read. True detection happens on the first byte of output.
+  const sourceKind = kind || (variant ? trackKind(master) : null) || TRACK.UNKNOWN;
+
+  const keyBytes = await fetchKeys([media, audioMedia].filter(Boolean), opts);
+
+  const videoTrack = buildTrack(media, keyBytes);
+  const plan = {
+    variant,
+    master,
+    media,
+    mediaUrl: media.url,
+    kind: sourceKind === TRACK.AUDIO ? "audio" : "video",
+    live: !!media.isLive,
+    init: videoTrack.init,
+    keyBytes,
+    segments: videoTrack.segments,
+    format: videoTrack.format,
+    duration: media.duration,
+  };
+
+  if (audioMedia) {
+    const at = buildTrack(audioMedia, keyBytes);
+    plan.audio = {
+      mediaUrl: audioMedia.url,
+      variant: audioVariant,
+      init: at.init,
+      segments: at.segments,
+      format: at.format,
+      duration: audioMedia.duration,
+      kind: "audio",
+    };
+    // Two TS tracks cannot be remuxed without re-encoding, and the video track
+    // is the one worth keeping, so say so plainly instead of shipping a file
+    // that silently lost its audio.
+    plan.mergeable = videoTrack.format === "mp4" && at.format === "mp4";
+  }
+
+  return plan;
+}
+
+function buildTrack(media, keyBytes) {
+  const initUrl = media.segments[0].map || null;
+  return {
+    init: initUrl ? [initUrl] : [],
+    segments: media.segments.map((s) => ({
+      index: s.index,
+      sequence: s.sequence,
+      uri: s.uri,
+      duration: s.duration,
+      key: s.key,
+    })),
+    format: initUrl ? "mp4" : "ts",
+    keyBytes,
+  };
+}
+
+/** Fetch each distinct AES-128 key exactly once, across every track. */
+async function fetchKeys(playlists, opts) {
+  const keyUris = [...new Set(playlists.flatMap((p) => p.segments.map((s) => s.key && s.key.uri).filter(Boolean)))];
+  const keyBytes = {};
+  for (const ku of keyUris) {
+    if (keyBytes[ku]) continue;
+    let buf;
+    try {
+      buf = await readAll(await request(ku, opts), 1024);
+    } catch (e) {
+      const msg = e instanceof JobError ? e.message : (e && e.message) || String(e);
+      throw new JobError(ERROR.KEY_FETCH_FAILED, `key fetch failed: ${msg}`, { url: ku, cause: e && e.code });
+    }
+    if (buf.length < 16) {
+      throw new JobError(ERROR.KEY_FETCH_FAILED, `key at ${ku} is ${buf.length} bytes, need 16`, { url: ku });
+    }
+    keyBytes[ku] = buf.slice(0, 16);
+  }
+  return keyBytes;
+}
+
+/** The file extension and MIME type a finished plan must be saved under. */
+export function outputExt(format, kind) {
+  if (format === "ts") return "ts";
+  if (format === "webm") return "webm";
+  if (format === "mkv") return "mkv";
+  return kind === "audio" ? "m4a" : "mp4";
+}
+
+export function outputMime(format, kind) {
+  if (format === "ts") return "video/mp2t";
+  if (format === "webm") return "video/webm";
+  if (format === "mkv") return "video/x-matroska";
+  return kind === "audio" ? "audio/mp4" : "video/mp4";
+}
+
+/**
+ * MIME type for a finished file, keyed on the extension it will be saved with.
+ *
+ * `chrome.downloads` uses this to pick the handler, so a wrong type turns a
+ * playable file into a download that opens in the wrong application. Anything
+ * we do not recognise is handed over as opaque bytes rather than mislabelled.
+ */
+const MIME_BY_EXT = Object.freeze({
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  mkv: "video/x-matroska",
+  ts: "video/mp2t",
+  flv: "video/x-flv",
+  ogv: "video/ogg",
+  "3gp": "video/3gpp",
+  m4a: "audio/mp4",
+  mp3: "audio/mpeg",
+  aac: "audio/aac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/ogg",
+  wav: "audio/wav",
+  flac: "audio/flac",
+});
+
+export function mimeForExt(ext) {
+  return MIME_BY_EXT[String(ext || "").toLowerCase().replace(/^\./, "")] || "application/octet-stream";
+}
+
+function matchVariant(variants, wanted) {
+  if (!wanted) return null;
+  if (typeof wanted === "string") {
+    return variants.find((v) => v.uri === wanted) || null;
+  }
+  return (
+    variants.find((v) => wanted.uri && v.uri === wanted.uri) ||
+    variants.find((v) => wanted.bandwidth != null && v.bandwidth === wanted.bandwidth) ||
+    null
+  );
+}
+
+/**
+ * Segment indices the output file itself says it holds.
+ *
+ * The engine appends in index order, so the store's recorded write order is a
+ * prefix of the stream. `onSegment` reaches the job record through the service
+ * worker, which can be torn down between a segment landing on disk and its
+ * counter being stored — the file is then ahead of the job record, and
+ * re-downloading that segment would append a second copy of it.
+ *
+ * @param {object} handle an open store handle
+ * @returns {Set<number>} indices already written, in any recorded form
+ */
+function recordedIds(handle) {
+  const out = new Set();
+  const seq = handle.sequence;
+  if (!Array.isArray(seq)) return out;
+  for (const id of seq) if (Number.isInteger(id)) out.add(id);
+  return out;
+}
+
+/**
+ * Execute an HLS plan into `store`.
+ *
+ * Progress semantics: `onSegment(index)` fires once per segment whose bytes
+ * are durably in the output, in index order. It is the unit of resume: record
+ * it, and a resumed run skips those indices.
+ *
+ * @param {object} plan
+ * @param {object} store
+ * @param {string} name
+ * @param {object} opts { concurrency, isComplete(index), onSegment(index),
+ *                        onProgress(done,total,bytes), requestOpts, signal }
+ */
+export async function runHls(plan, store, name, opts = {}) {
+  const handle = await store.open(name);
+  const total = plan.segments.length;
+  const concurrency = Math.max(1, Math.min(8, opts.concurrency || 4));
+  const isComplete = opts.isComplete || (() => false);
+  const onSegment = opts.onSegment || (() => {});
+  const onProgress = opts.onProgress || (() => {});
+  const reqOpts = { ...(opts.requestOpts || {}), signal: opts.signal };
+
+  try {
+    // A write the process did not survive can leave part of a segment behind.
+    // It belongs to no index, no re-fetch can complete it, and the next segment
+    // appended after it would splice two halves of different segments together,
+    // so the file is cut back to the last write the store recorded first.
+    if (handle.unrecordedBytes > 0 && typeof handle.truncateTo === "function") {
+      await handle.truncateTo(handle.recordedSize);
+    }
+
+    // 1. Attachments first, in order, before any segment.
+    //
+    // A resumed job has already written its init segment. Writing it again
+    // would prepend a second copy and corrupt an fMP4 output, so a store that
+    // can report what it holds is asked first.
+    for (const u of plan.init) {
+      const id = `init:${u}`;
+      if (typeof handle.hasWrite === "function" && (await handle.hasWrite(id))) continue;
+      const buf = await readAll(await request(u, reqOpts));
+      await handle.writeAttachment(id, buf);
+    }
+
+    // 2. Segment pool. Fetchers run ahead; writers run strictly in index order.
+    const ready = new Map(); // index -> Uint8Array
+    let nextFetch = 0;
+    let nextWrite = 0;
+    let doneSegments = 0;
+
+    const skip = new Set(plan.segments.filter((s) => isComplete(s.index)).map((s) => s.index));
+    // The file is the authority on what is already downloaded, not only the
+    // job's persisted counter: a segment can land on disk a moment before its
+    // progress report is stored, and re-fetching it would double it.
+    for (const i of recordedIds(handle)) skip.add(i);
+
+    const flush = async () => {
+      while (nextWrite < total) {
+        if (skip.has(nextWrite)) {
+          nextWrite++;
+          doneSegments++;
+          onProgress(doneSegments, total, handle.size);
+          continue;
+        }
+        if (!ready.has(nextWrite)) return;
+        const buf = ready.get(nextWrite);
+        ready.delete(nextWrite);
+        await handle.write(nextWrite, buf);
+        nextWrite++;
+        doneSegments++;
+        onSegment(nextWrite - 1);
+        onProgress(doneSegments, total, handle.size);
+      }
+    };
+
+    const fetchOne = (seg) => fetchSegment(seg, plan.keyBytes, reqOpts);
+
+    let fatal = null;
+    const worker = async () => {
+      for (;;) {
+        if (fatal) return;
+        if (opts.signal && opts.signal.aborted) throw cancelled();
+        const i = nextFetch++;
+        if (i >= total) return;
+        if (skip.has(i)) continue;
+        const buf = await fetchOne(plan.segments[i]);
+        ready.set(i, buf);
+        await flush();
+      }
+    };
+
+    const results = await Promise.allSettled(Array.from({ length: Math.min(concurrency, total) }, worker));
+    // Drain anything the pool finished out of order before a failure.
+    await flush();
+
+    const rejected = results.find((r) => r.status === "rejected");
+    if (rejected) {
+      return {
+        ok: false,
+        error: rejected.reason,
+        bytesWritten: handle.size,
+        segmentsDone: doneSegments,
+        total,
+      };
+    }
+
+    return { ok: true, bytesWritten: handle.size, segmentsDone: doneSegments, total, format: plan.format };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live HLS: record instead of refusing
+// ---------------------------------------------------------------------------
+
+/**
+ * Record a live HLS stream by re-reading its media playlist.
+ *
+ * A live playlist is a sliding window: segments appear, and older ones drop off
+ * the front while EXT-X-MEDIA-SEQUENCE advances. Media sequence numbers are
+ * therefore the identity of a segment — never its position in the list — and
+ * that is what makes this loop safe to run for hours without writing a segment
+ * twice or missing one that shifted.
+ *
+ * Stops on any of: EXT-X-ENDLIST (the stream ended), `signal` abort, the
+ * recorded-duration cap, the byte cap, or the wall-clock cap. All of those are
+ * ordinary endings, not failures, so the caller always gets `ok: true` with the
+ * bytes it managed to record.
+ *
+ * @param {object} plan from resolveHls, with live: true
+ * @param {object} opts { signal, requestOpts, onProgress, onSegment,
+ *                        maxDurationSec, maxBytes, maxMs, pollIntervalMs }
+ */
+export async function runLive(plan, store, name, opts = {}) {
+  const handle = await store.open(name);
+  const reqOpts = { ...(opts.requestOpts || {}), signal: opts.signal };
+  const onProgress = opts.onProgress || (() => {});
+  const onSegment = opts.onSegment || (() => {});
+  const keyBytes = { ...plan.keyBytes };
+
+  const maxDurationSec = opts.maxDurationSec > 0 ? opts.maxDurationSec : 0;
+  const maxBytes = opts.maxBytes > 0 ? opts.maxBytes : 0;
+  const maxMs = opts.maxMs > 0 ? opts.maxMs : 6 * 60 * 60 * 1000;
+
+  const seen = new Set();
+  let written = 0;
+  let recorded = 0;
+  let stopReason = "unknown";
+  let attachmentsDone = new Set();
+  const started = Date.now();
+
+  try {
+    for (;;) {
+      if (opts.signal && opts.signal.aborted) {
+        stopReason = "aborted";
+        break;
+      }
+
+      // Re-reading every pass is the point: the playlist is the only source of
+      // truth about what exists right now.
+      const text = await request(plan.mediaUrl, reqOpts).then((r) => r.text());
+      const media = parsePlaylist(text, plan.mediaUrl);
+      if (!media.segments.length) {
+        if (!media.isLive) {
+          stopReason = "endlist";
+          break;
+        }
+        await sleep(opts.pollIntervalMs ?? pollDelay(media));
+        continue;
+      }
+
+      // The init segment is written before the first media segment, and once.
+      const initUrl = media.segments[0].map || null;
+      if (initUrl && !attachmentsDone.has(initUrl)) {
+        const id = `init:${initUrl}`;
+        if (!(typeof handle.hasWrite === "function" && (await handle.hasWrite(id)))) {
+          await handle.writeAttachment(id, await readAll(await request(initUrl, reqOpts)));
+        }
+        attachmentsDone.add(initUrl);
+      }
+
+      for (const seg of media.segments) {
+        if (seen.has(seg.sequence)) continue;
+        if (opts.signal && opts.signal.aborted) {
+          stopReason = "aborted";
+          break;
+        }
+
+        // A key that rotates mid-stream is fetched the first time it is seen.
+        if (seg.key && seg.key.method === "AES-128" && !keyBytes[seg.key.uri]) {
+          const kb = await readAll(await request(seg.key.uri, reqOpts), 1024);
+          if (kb.length < 16) throw new JobError(ERROR.KEY_FETCH_FAILED, `key at ${seg.key.uri} is ${kb.length} bytes, need 16`);
+          keyBytes[seg.key.uri] = kb.slice(0, 16);
+        }
+
+        const buf = await fetchSegment(seg, keyBytes, reqOpts);
+        await handle.append(buf);
+        seen.add(seg.sequence);
+        written++;
+        recorded += seg.duration || 0;
+        onSegment(written - 1);
+        onProgress(written, 0, handle.size, recorded);
+      }
+
+      // ENDLIST means the stream is over: everything that exists is now ours.
+      if (!media.isLive) {
+        stopReason = "endlist";
+        break;
+      }
+      if (maxDurationSec && recorded >= maxDurationSec) {
+        stopReason = "maxDuration";
+        break;
+      }
+      if (maxBytes && handle.size >= maxBytes) {
+        stopReason = "maxBytes";
+        break;
+      }
+      if (Date.now() - started >= maxMs) {
+        stopReason = "maxMs";
+        break;
+      }
+
+      await sleep(opts.pollIntervalMs ?? pollDelay(media));
+    }
+
+    return {
+      ok: true,
+      bytesWritten: handle.size,
+      segmentsDone: written,
+      total: written,
+      format: plan.format,
+      live: true,
+      recordedSec: recorded,
+      stopReason,
+    };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/** Poll a bit faster than the target duration, so a segment is rarely missed. */
+function pollDelay(media) {
+  const target = media.targetDuration || media.duration / Math.max(1, media.segments.length) || 6;
+  return Math.max(500, Math.min(10_000, Math.round((target * 1000) / 2)));
+}
+
+/** One segment, decrypted if the playlist asked for it. Shared by both runners. */
+async function fetchSegment(seg, keyBytes, reqOpts) {
+  let buf = await readAll(await request(seg.uri, reqOpts));
+  if (!seg.key) return buf;
+  if (seg.key.method !== "AES-128") {
+    throw new JobError(ERROR.DRM, `unsupported: DRM (METHOD=${seg.key.method})`);
+  }
+  const key = keyBytes[seg.key.uri];
+  if (!key) throw new JobError(ERROR.KEY_FETCH_FAILED, "segment key was never fetched");
+  try {
+    return await decryptAes128(buf, key, segmentIv(seg.key.iv, seg.sequence));
+  } catch (e) {
+    throw new JobError(ERROR.KEY_FETCH_FAILED, `AES-128 decrypt failed: ${(e && e.message) || e}`, { index: seg.index });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Two tracks -> one file
+// ---------------------------------------------------------------------------
+
+/**
+ * Download a plan whose audio lives in a separate rendition, then remux the two
+ * fMP4 tracks into a single playable MP4.
+ *
+ * The merge is a pure-JS container rewrite (`core/mp4.mjs`): coded samples are
+ * copied verbatim, so there is no re-encode and no quality loss. It is only
+ * attempted for two fMP4 tracks — MPEG-TS cannot be rewritten without decoding,
+ * and quietly shipping a file that lost its audio would be worse than saying so.
+ *
+ * Progress is reported as (track, segmentIndex), where `track` is "video" or
+ * "audio", so a resume can key on both indices independently. A single-track
+ * plan reports ("video", i) — the track label is always present, so a caller
+ * never has to guess which argument holds the index.
+ *
+ * @returns {Promise<object>} the same result shape as runHls, plus `merged`
+ */
+export async function runMerged(plan, store, name, opts = {}) {
+  // A caller written against the single-track signature takes (i) only; one
+  // written for a split plan takes (track, i). Arity decides which, so the
+  // index can never silently slip into the track position.
+  const wantsTrack = (fn) => typeof fn === "function" && fn.length >= 2;
+  const optsFor = (track) => {
+    const wrap = (fn, apply) =>
+      typeof fn !== "function" ? fn : wantsTrack(fn) ? (...a) => fn(track, ...a) : (...a) => fn(...a);
+    return {
+      ...opts,
+      isComplete: opts.isComplete ? (i) => (wantsTrack(opts.isComplete) ? opts.isComplete(track, i) : opts.isComplete(i)) : undefined,
+      onSegment: wrap(opts.onSegment),
+      onProgress: wrap(opts.onProgress),
+    };
+  };
+
+  const audio = plan.audio;
+  if (!audio) return runHls(plan, store, name, optsFor("video"));
+
+  const vName = `${name}.v`;
+  const aName = `${name}.a`;
+
+  if (!plan.mergeable) {
+    // Keep the video track: it is the one that carries the picture, and the
+    // caller is told the audio was left behind rather than discovering it.
+    const res = await runHls(plan, store, vName, optsFor("video"));
+    if (!res.ok) return res;
+    const moved = await promote(store, vName, name);
+    return {
+      ...moved,
+      segmentsDone: res.segmentsDone,
+      total: res.total,
+      format: res.format,
+      mergeSkipped: plan.mergeSkipReason || "ts-tracks",
+    };
+  }
+
+  const vres = await runHls({ ...plan, audio: undefined }, store, vName, optsFor("video"));
+  if (!vres.ok) return vres;
+
+  const ares = await runHls(
+    {
+      ...plan,
+      ...audio,
+      keyBytes: plan.keyBytes,
+      audio: undefined,
+    },
+    store,
+    aName,
+    optsFor("audio")
+  );
+  if (!ares.ok) return ares;
+
+  const vBytes = await readStore(store, vName);
+  const aBytes = await readStore(store, aName);
+
+  let merged;
+  try {
+    merged = mergeTrackFiles(vBytes, aBytes);
+  } catch (e) {
+    // A file we cannot merge is still two playable halves; do not throw away a
+    // completed download over it.
+    await store.remove(aName).catch(() => {});
+    const moved = await promote(store, vName, name);
+    return {
+      ...moved,
+      segmentsDone: vres.segmentsDone + ares.segmentsDone,
+      total: vres.total + ares.total,
+      format: vres.format,
+      mergeFailed: (e && e.message) || String(e),
+    };
+  }
+
+  await store.remove(vName).catch(() => {});
+  await store.remove(aName).catch(() => {});
+  await commitBytes(store, name, merged);
+
+  return {
+    ok: true,
+    bytesWritten: merged.byteLength,
+    segmentsDone: vres.segmentsDone + ares.segmentsDone,
+    total: vres.total + ares.total,
+    format: "mp4",
+    merged: true,
+  };
+}
+
+/** Move a finished temporary track to the final name. */
+async function promote(store, from, to) {
+  const bytes = await readStore(store, from);
+  await store.remove(from).catch(() => {});
+  await commitBytes(store, to, bytes);
+  return { ok: true, bytesWritten: bytes.byteLength, segmentsDone: 0, total: 0, format: "mp4" };
+}
+
+/**
+ * Write a finished byte image to its final name, discarding anything a killed
+ * attempt left there.
+ *
+ * Both callers build these bytes in one go out of the temporary track files, so
+ * whatever already sits at `to` is a partial image from an earlier attempt —
+ * appending onto it would leave the finished download holding the stream twice.
+ */
+async function commitBytes(store, to, bytes) {
+  const out = await store.open(to);
+  try {
+    // A fresh writable would zero-fill, so the cut goes through the handle.
+    if (typeof out.truncateTo === "function") await out.truncateTo(0);
+    else await out.truncate();
+    await out.append(bytes);
+  } finally {
+    await out.close().catch(() => {});
+  }
+  return bytes.byteLength;
+}
+
+async function readStore(store, name) {
+  const h = await store.open(name);
+  try {
+    return await h.readAll();
+  } finally {
+    await h.close().catch(() => {});
+  }
+}
+
+/**
+ * Merge a video-only and an audio-only MP4 into one file.
+ *
+ * Split out from the runner so it can be tested without a network at all.
+ * Throws a readable error when either input is not a single-track MP4.
+ */
+export function mergeTrackFiles(videoBytes, audioBytes) {
+  const v = parseTracks(videoBytes);
+  const a = parseTracks(audioBytes);
+  if (!v.tracks.length) throw new Error("video track: no MP4 track found");
+  if (!a.tracks.length) throw new Error("audio track: no MP4 track found");
+
+  const vTrack = v.video || v.tracks.find((t) => t.type === HANDLER.VIDEO) || v.tracks[0];
+  const aTrack = a.audio || a.tracks.find((t) => t.type === HANDLER.AUDIO);
+  if (!aTrack) throw new Error("audio track: no audio track found");
+
+  const vSamples = extractSamples(videoBytes, vTrack.id);
+  const aSamples = extractSamples(audioBytes, aTrack.id);
+  if (!vSamples || !vSamples.samples.length) throw new Error("video track: no samples");
+  if (!aSamples || !aSamples.samples.length) throw new Error("audio track: no samples");
+
+  return muxTracks([vSamples, aSamples]);
+}
+
+// ---------------------------------------------------------------------------
+// Direct files
+// ---------------------------------------------------------------------------
+
+/**
+ * Download a direct media file, using byte ranges when the server offers them.
+ *
+ * The first response tells us the size and whether ranges are supported. If a
+ * window comes up short, only the missing tail is re-requested — never the
+ * whole file.
+ */
+export async function runDirect(url, store, name, opts = {}) {
+  const handle = await store.open(name);
+  const reqOpts = { ...(opts.requestOpts || {}), signal: opts.signal };
+  const onProgress = opts.onProgress || (() => {});
+
+  try {
+    // A resumed job already has bytes on disk: ask for the rest, not the whole
+    // file again. `have` is the true on-disk length reported by the store.
+    const have = handle.size || 0;
+    const firstOpts = have > 0 ? { ...reqOpts, headers: { ...(reqOpts.headers || {}), Range: `bytes=${have}-` } } : reqOpts;
+
+    const head = await request(url, firstOpts);
+    const total = int(head.headers.get("content-length"));
+    const acceptRanges = /bytes/i.test(head.headers.get("accept-ranges") || "");
+    const contentRange = /^bytes\s+(\d+)-(\d+)\/(\d+)/i.exec(head.headers.get("content-range") || "");
+    // On a 206 the Content-Length is only THIS slice: the resource's true size
+    // is the third field of Content-Range. Preferring Content-Length here would
+    // make a ranged resume look like an over-long response.
+    const fullSize = contentRange ? int(contentRange[3]) : total;
+    const rangeStart = contentRange ? int(contentRange[1]) : 0;
+
+    // We asked for `bytes=have-` and got a 200 with the whole file: the server
+    // ignores Range. Truncate first, or we would append a second copy on top of
+    // the bytes already on disk and produce a corrupt file.
+    if (have > 0 && !contentRange) {
+      if (typeof handle.truncate !== "function") {
+        throw new JobError(ERROR.RANGE_MISMATCH, "server ignored the Range request and the store cannot truncate");
+      }
+      await handle.truncate();
+    }
+
+    let received = contentRange ? rangeStart : 0;
+    let appended = 0;
+
+    const drain = async (res) => {
+      for await (const chunk of chunks(res.body)) {
+        await handle.append(chunk);
+        appended += chunk.length;
+        received = (contentRange ? rangeStart : 0) + appended;
+        onProgress(received, fullSize || handle.size);
+      }
+    };
+
+    await drain(head);
+
+    // Short window? Fetch only the missing tail.
+    if (fullSize && received < fullSize && acceptRanges) {
+      received = await fillTail(url, handle, received, fullSize, reqOpts, onProgress);
+    }
+
+    if (fullSize && received !== fullSize) {
+      throw new JobError(ERROR.RANGE_MISMATCH, `expected ${fullSize} bytes, received ${received}`);
+    }
+
+    return { ok: true, bytesWritten: handle.size, total: fullSize || handle.size, format: guessDirectFormat(url) };
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+async function fillTail(url, handle, start, total, reqOpts, onProgress) {
+  let received = start;
+  while (received < total) {
+    const res = await request(url, { ...reqOpts, headers: { ...(reqOpts.headers || {}), Range: `bytes=${received}-` } });
+    let added = 0;
+    for await (const chunk of chunks(res.body)) {
+      await handle.append(chunk);
+      added += chunk.length;
+      received += chunk.length;
+      onProgress(received, total);
+    }
+    if (added === 0) {
+      throw new JobError(ERROR.RANGE_MISMATCH, `range request at ${received} returned no data`);
+    }
+  }
+  return received;
+}
+
+/**
+ * The extension a direct file must be saved under, taken from its URL.
+ *
+ * Reporting every file as "mp4" was wrong in a way the user sees: a `.mkv` or
+ * `.mp3` download landed on disk with the wrong extension and the wrong MIME
+ * type. When the URL says nothing, MP4 is the best guess — it is the container
+ * the web serves most often, and a wrong extension is still fixable by the user.
+ */
+const DIRECT_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ts|flv|ogv|3gp|m4a|mp3|aac|ogg|oga|opus|wav|flac)(?:[?#]|$)/i;
+
+function guessDirectFormat(url) {
+  const m = DIRECT_EXT_RE.exec(String(url));
+  return m ? m[1].toLowerCase() : "mp4";
+}
+
+function int(v) {
+  const n = parseInt(v, 10);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/** Yield a fetch body as chunks, for both undici (Node) and browser streams. */
+export async function* chunks(body) {
+  if (!body) return;
+  if (typeof body.getReader === "function") {
+    const reader = body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        yield value;
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    return;
+  }
+  if (typeof body[Symbol.asyncIterator] === "function") {
+    for await (const c of body) yield c;
+  }
+}
+
+/** Verify the finished output before it is handed to the download stage. */
+export async function verifyFromStore(store, name, format) {
+  const handle = await store.open(name);
+  try {
+    const bytes = await handle.readAll();
+    return verifyOutput(format, bytes);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}

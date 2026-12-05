@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <!-- Designed by NerdyPrince -->
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="author" content="NerdyPrince">
+  <meta name="theme-color" content="#0d0c0a">
+  <title>ضبط‌کنندهٔ استریم NerdyPrince</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="panel.css">
+  <link rel="stylesheet" href="player.css">
+</head>
+<body>
+
+  <!--
+    Side panel — "signal deck".
+
+    This page owns nothing: no jobs, no network work, no state that must
+    survive closing. Everything on screen comes from chrome.storage and is
+    re-rendered by panel.mjs. Markup here is the contract that panel.mjs and
+    player.mjs are written against.
+  -->
+
+  <header id="topbar" class="topbar">
+    <div class="topbar__brand">
+      <svg class="crown" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+        <path d="M3 14.6 1.6 5.8l4.5 2.7L10 3.3l3.9 5.2 4.5-2.7-1.4 8.8z"></path>
+      </svg>
+      <span class="wordmark" dir="ltr">NerdyPrince</span>
+      <span class="tagline">ضبط‌کنندهٔ استریم</span>
+    </div>
+
+    <span id="scan-summary" class="scan-summary"><i class="scan-pip" aria-hidden="true"></i>در حال خواندن صفحه…</span>
+
+    <div class="topbar__actions">
+      <button id="refresh" class="btn btn--icon" type="button" title="اسکن دوبارهٔ صفحه" aria-label="اسکن دوبارهٔ صفحه">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M13.5 8a5.5 5.5 0 1 1-1.62-3.9M13.6 2.4v3.2h-3.2"></path>
+        </svg>
+      </button>
+      <button id="settings-toggle" class="btn btn--icon" type="button" title="تنظیمات دانلود" aria-label="تنظیمات دانلود">
+        <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+          <path d="M2.4 5.2h11.2M2.4 10.8h11.2"></path>
+          <circle cx="6" cy="5.2" r="1.7"></circle>
+          <circle cx="10.4" cy="10.8" r="1.7"></circle>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <section id="settings" class="settings" hidden>
+    <div class="settings__perf" aria-hidden="true"></div>
+
+    <div class="field">
+      <label for="subfolder">پوشهٔ دانلود</label>
+      <input id="subfolder" class="input" type="text" spellcheck="false" autocomplete="off"
+             placeholder="VideoGrabber" title="نام پوشه‌ای که فایل‌ها داخل آن ذخیره می‌شوند">
+    </div>
+
+    <div class="field">
+      <label for="concurrency">قطعه‌های هم‌زمان</label>
+      <div class="field__row">
+        <input id="concurrency" type="range" min="1" max="8" step="1" value="4"
+               title="هرچه بیشتر، دانلود سریع‌تر؛ نتیجه تغییری نمی‌کند">
+        <output id="concurrency-out" for="concurrency" class="num">4</output>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="live-cap">سقف ضبط زنده (ثانیه)</label>
+      <input id="live-cap" class="input" type="number" min="0" max="600" step="5" value="0"
+             title="۰ یعنی بدون محدودیت؛ ضبط با پر شدن حافظه خودش تمام می‌شود">
+    </div>
+
+    <p class="hint">
+      قطعه‌ها هم‌زمان گرفته می‌شوند اما به ترتیب شماره روی دیسک نوشته می‌شوند؛
+      پس عدد کمتر فقط سرعت را کم می‌کند، نه سالم بودن فایل را.
+      سقف ضبط زنده روی <span class="num" dir="ltr">0</span> باشد، ضبط تا پایان پخش ادامه دارد.
+    </p>
+
+    <p class="hint hint--keys">
+      دکمهٔ اسکن عنوان صفحه را دوباره می‌خواند؛ تنظیمات همین‌جا ذخیره می‌شود.
+    </p>
+  </section>
+
+  <main id="views" class="views">
+
+    <section class="group">
+      <div class="group__head">
+        <h2>روی این صفحه</h2>
+        <span id="tab-note" class="chip num"></span>
+      </div>
+
+      <ul id="items" class="items"></ul>
+
+      <p id="items-empty" class="empty">
+        <svg class="empty__scene" viewBox="0 0 120 40" aria-hidden="true" focusable="false">
+          <rect class="scene__frame" x="1" y="7" width="118" height="26" rx="3"></rect>
+          <path class="scene__rail" d="M7 27h106"></path>
+          <path class="scene__pull" d="M46 27V10"></path>
+          <rect class="scene__load" x="43.5" y="7" width="5" height="3" rx="1"></rect>
+          <circle class="scene__pip" cx="112" cy="11" r="2"></circle>
+        </svg>
+        <span class="empty__title">هنوز چیزی پیدا نشده</span>
+        <span class="empty__body">
+          ویدیو را در صفحه پخش کن، بعد دکمهٔ اسکن بالا را بزن. استریم‌های
+          <span dir="ltr">HLS</span> و <span dir="ltr">DASH</span> و فایل‌های مستقیم
+          <span dir="ltr">MP4</span>، <span dir="ltr">WebM</span> و <span dir="ltr">MKV</span> همین‌جا فهرست می‌شوند.
+        </span>
+      </p>
+    </section>
+
+    <section class="group">
+      <div class="group__head">
+        <h2>دانلودها</h2>
+        <div class="group__tools">
+          <button id="history-toggle" class="btn btn--tiny" type="button" aria-pressed="false" aria-controls="jobs" title="نمایش یا پنهان کردن دانلودهای تمام‌شده" hidden>تاریخچه</button>
+          <button id="clear-history" class="btn btn--tiny" type="button" title="پاک کردن دانلودهای تمام‌شده از فهرست" hidden>پاک کردن تمام‌شده‌ها</button>
+        </div>
+      </div>
+
+      <ul id="jobs" class="items"></ul>
+
+      <p id="jobs-empty" class="empty">
+        دانلودی در جریان نیست
+        <span class="empty__body">با زدن دکمهٔ دانلود روی هر ردیف، کار همین‌جا با نوار قطعه‌ها نمایش داده می‌شود و بعد از بستن پنل هم ادامه پیدا می‌کند.</span>
+      </p>
+    </section>
+
+  </main>
+
+  <footer id="statusbar" class="statusbar">
+    <span id="engine-status" class="statusbar__engine" role="status" aria-live="polite">
+      آماده · منتظر دستور
+    </span>
+    <span class="np-sign">
+      <a class="np-sign__link" dir="ltr" href="https://github.com/Nerdy-Prince" target="_blank" rel="noopener" title="Nerdy Prince on GitHub">
+        <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+          <path d="M3 14.6 1.6 5.8l4.5 2.7L10 3.3l3.9 5.2 4.5-2.7-1.4 8.8z"></path>
+        </svg>
+        NerdyPrince
+      </a>
+      <a class="np-sign__link" dir="ltr" href="https://x.com/Nerdy_Prince1" target="_blank" rel="noopener" title="@Nerdy_Prince1 on X">𝕏 @Nerdy_Prince1</a>
+      <a class="np-sign__link" dir="ltr" href="https://github.com/Nerdy-Prince/nerdyprince-video-grabber" target="_blank" rel="noopener" title="مخزن پروژه در GitHub">GitHub</a>
+    </span>
+  </footer>
+
+  <div id="preview" class="screen" hidden>
+    <div class="screen__frame">
+      <div class="screen__head">
+        <span id="preview-title" class="screen__title"></span>
+        <span id="preview-note" class="screen__note"></span>
+        <button id="preview-close" class="btn btn--icon" type="button" title="بستن پیش‌نمایش" aria-label="بستن پیش‌نمایش">
+          <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <path d="M4 4l8 8M12 4l-8 8"></path>
+          </svg>
+        </button>
+      </div>
+
+      <!-- player.mjs mounts its own element here; nothing inside is styled by panel.css. -->
+      <div id="preview-stage" class="screen__stage"></div>
+
+      <p id="preview-msg" class="screen__msg" hidden></p>
+    </div>
+  </div>
+
+  <template id="tpl-item">
+    <li class="item" data-kind>
+      <div class="item__thumb" data-thumb>
+        <span class="item__kind" data-badge></span>
+        <span class="item__res num" data-res></span>
+        <span class="item__proto" data-proto dir="ltr"></span>
+      </div>
+
+      <div class="item__body">
+        <p class="item__title"></p>
+        <p class="item__meta num"></p>
+        <div class="item__status"></div>
+      </div>
+
+      <div class="item__actions">
+        <select class="variant" aria-label="انتخاب کیفیت" hidden></select>
+
+        <div class="peek-slot" data-peek-slot>
+          <!-- No title attribute: a hover tooltip would print text on top
+               of the very window it describes, and the window is meant to be
+               nothing but picture. The accessible name stays on aria-label. -->
+          <div class="peek" data-peek tabindex="0" role="button"
+               aria-label="پیش‌نمایش سریع این ویدیو">
+            <span class="peek__idle" aria-hidden="true">
+              <svg viewBox="0 0 12 12" focusable="false"><path d="M4.4 3.1 9 6l-4.6 2.9z"></path></svg>
+            </span>
+          </div>
+        </div>
+
+        <button class="btn btn--icon preview-btn" type="button" title="پیش‌نمایش در صفحهٔ بزرگ" aria-label="پیش‌نمایش در صفحهٔ بزرگ">
+          <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <rect x="1.8" y="3.2" width="12.4" height="8.2" rx="1.4"></rect>
+            <path d="M5.6 13.6h4.8"></path>
+          </svg>
+        </button>
+
+        <button class="btn btn--primary download-btn" type="button">دانلود</button>
+
+        <button class="btn btn--record live-btn" type="button" hidden>
+          <i class="rec-dot" aria-hidden="true"></i>ضبط زنده
+        </button>
+      </div>
+    </li>
+  </template>
+
+  <template id="tpl-job">
+    <li class="job" data-state>
+      <div class="job__head">
+        <p class="job__name"></p>
+        <span class="badge" data-badge></span>
+      </div>
+
+      <div class="job__rail" data-rail>
+        <span class="rail__fill" data-fill></span>
+      </div>
+
+      <p class="job__meta num" data-meta></p>
+      <p class="job__note" data-note hidden></p>
+      <p class="job__err" data-err hidden></p>
+
+      <div class="job__actions">
+        <button class="btn btn--tiny resume-btn" type="button" hidden>ادامه</button>
+        <button class="btn btn--tiny cancel-btn" type="button">لغو</button>
+        <button class="btn btn--tiny open-btn" type="button" hidden>پخش</button>
+        <button class="btn btn--tiny reveal-btn" type="button" hidden>نمایش فایل</button>
+        <button class="btn btn--tiny retry-btn" type="button" hidden>تلاش دوباره</button>
+        <button class="btn btn--tiny remove-btn" type="button" hidden>حذف از فهرست</button>
+      </div>
+    </li>
+  </template>
+
+  <!-- hls.js, bundled locally. MV3 forbids remote code, so this never loads from a CDN. -->
+  <script src="../lib/hls.min.js"></script>
+  <script type="module" src="panel.mjs"></script>
+</body>
+</html>

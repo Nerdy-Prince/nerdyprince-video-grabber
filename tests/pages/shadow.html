@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Video inside an open shadow root</title></head>
+<body style="font:14px sans-serif;background:#111;color:#ddd">
+  <h1>Open shadow root</h1>
+  <p>The video below lives inside a custom element's OPEN shadow root. A plain
+     <code>document.querySelector('video')</code> cannot see it, so detection must
+     walk shadow roots recursively.</p>
+
+  <my-player></my-player>
+
+  <script>
+    customElements.define('my-player', class extends HTMLElement {
+      connectedCallback() {
+        const root = this.attachShadow({ mode: 'open' }); // OPEN on purpose
+        root.innerHTML = `
+          <style>:host{display:block}</style>
+          <video id="v" src="/direct/sample.mp4" controls width="480"></video>`;
+      }
+    });
+  </script>
+</body>
+</html>

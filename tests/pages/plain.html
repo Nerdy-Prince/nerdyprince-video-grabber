@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Plain video page</title></head>
+<body style="font:14px sans-serif;background:#111;color:#ddd">
+  <h1>Plain &lt;video&gt; element</h1>
+  <video id="v" src="/direct/sample.mp4" controls width="480"></video>
+  <p>
+    <a href="/hls_ts/master.m3u8">HLS master (TS)</a> ·
+    <a href="/hls_fmp4/master.m3u8">HLS master (fMP4)</a> ·
+    <a href="/hls_aes/master.m3u8">HLS AES-128</a> ·
+    <a href="/hls_seq/master.m3u8">HLS AES-128 (sequence IV)</a> ·
+    <a href="/drm/master.m3u8">HLS DRM</a> ·
+    <a href="/live/master.m3u8">HLS live</a> ·
+    <a href="/dash/stream.mpd">DASH</a> ·
+    <a href="/flaky/hls_ts/master.m3u8">HLS with one dropped segment</a> ·
+    <a href="/expired/hls_ts/master.m3u8">HLS with one 403</a>
+  </p>
+</body>
+</html>

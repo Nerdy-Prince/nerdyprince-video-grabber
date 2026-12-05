@@ -1,0 +1,636 @@
+// ---------------------------------------------------------------------------
+// Content script: page-side detection.
+//
+// Runs in every frame (all_frames: true). Its only job is to tell the service
+// worker what media exists in this frame, and to report DRM signals it can see
+// from the page (an "encrypted" event or MediaKeys on a video element).
+//
+// It deliberately does NOT download anything: the panel and the popup are
+// destroyed when closed, and content scripts die with the page. All network
+// work happens in the offscreen document.
+//
+// Detection sources:
+//   1. <video>/<source>/<audio> elements, including open shadow roots
+//   2. MutationObserver for elements inserted later
+//   3. performance.getEntriesByType('resource') for media already loaded
+//   4. JSON-LD, og:/twitter: meta tags and <link rel=preload> hints
+//   5. DRM: the "encrypted" event, mediaKeys, EME requestMediaKeySystemAccess
+//      and the widevine/playready MIME strings a page asks its SourceBuffer for
+// ---------------------------------------------------------------------------
+
+(() => {
+  // Guard against double-injection (the SW may also inject us on demand).
+  if (window.__npVideoGrabberLoaded) return;
+  window.__npVideoGrabberLoaded = true;
+
+  // -------------------------------------------------------------------------
+  // The extension lists.
+  //
+  // Content scripts cannot import ES modules (manifest.json declares this file
+  // as a classic script), so the arrays below are a copy. They are not the
+  // source of truth: core/classify.mjs owns the canonical list, background.js
+  // re-exports it, and as soon as this frame can talk to the service worker
+  // adoptExtensions() replaces these regexes with ones built from the
+  // canonical arrays. The literals only have to be good enough for the passes
+  // that run before that reply arrives.
+  // -------------------------------------------------------------------------
+  const LOCAL_HLS_EXT = ["m3u8"];
+  const LOCAL_DASH_EXT = ["mpd"];
+  const LOCAL_DIRECT_EXT = [
+    "mp4", "m4v", "webm", "mkv", "mov", "ts", "m4s", "ogv", "flv", "3gp",
+    "mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac",
+  ];
+
+  // Containers that never carry a video track, so the panel can label a hit
+  // "audio" instead of offering it as a video.
+  const AUDIO_EXTS = new Set(["mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac"]);
+
+  const MAX_RESOURCE_ENTRIES = 500; // a hostile page can have tens of thousands
+  const MAX_JSONLD = 50;
+  const MAX_WALK = 20000; // elements visited per pass, across shadow roots
+
+  let MEDIA_EXT_RE;
+  let PLAYLIST_EXT_RE;
+  let AUDIO_EXT_RE;
+
+  /** Build the three regexes from one extension list. */
+  function buildRegexes(hls, dash, direct) {
+    const escape = (list) => list.map((e) => String(e).replace(/[^a-z0-9]/gi, "")).filter(Boolean);
+    const hlsSrc = escape(hls).join("|");
+    const dashSrc = escape(dash).join("|");
+    const mediaSrc = [...escape(hls), ...escape(dash), ...escape(direct)].join("|");
+    const audioSrc = [...AUDIO_EXTS].join("|");
+    MEDIA_EXT_RE = new RegExp(`\\.(?:${mediaSrc})(?:[?#]|$)`, "i");
+    PLAYLIST_EXT_RE = new RegExp(`\\.(?:${hlsSrc || "m3u8"}|${dashSrc || "mpd"})(?:[?#]|$)`, "i");
+    AUDIO_EXT_RE = new RegExp(`\\.(?:${audioSrc})(?:[?#]|$)`, "i");
+  }
+
+  buildRegexes(LOCAL_HLS_EXT, LOCAL_DASH_EXT, LOCAL_DIRECT_EXT);
+
+  /**
+   * Adopt the canonical lists from the service worker. A missing or failed
+   * reply is not an error: the literals above keep working, and the SW still
+   * classifies every URL it is told about.
+   */
+  function adoptExtensions() {
+    try {
+      chrome.runtime.sendMessage({ type: "MEDIA_EXTENSIONS" }, (r) => {
+        void chrome.runtime.lastError;
+        if (!r || !r.ok) return;
+        if (!Array.isArray(r.hls) || !Array.isArray(r.dash) || !Array.isArray(r.direct)) return;
+        buildRegexes(r.hls, r.dash, r.direct);
+      });
+    } catch {
+      /* the extension was reloaded under us */
+    }
+  }
+
+  const reported = new Map(); // url -> timestamp, to keep the message rate sane
+  const REPORT_DEBOUNCE_MS = 1000;
+
+  let drmReported = new Set();
+
+  function post(obj) {
+    try {
+      chrome.runtime.sendMessage(obj);
+    } catch {
+      // The extension was reloaded or the context is being torn down.
+    }
+  }
+
+  function absolute(url) {
+    try {
+      return new URL(url, location.href).href;
+    } catch {
+      return url;
+    }
+  }
+
+  /**
+   * The name a person would recognise for THIS media.
+   *
+   * `document.title` is deliberately not used: on a page with nine players every
+   * row would carry the same name. The element's own label wins, and the file
+   * name of the media URL is the fallback.
+   */
+  function labelFor(el, url) {
+    const own = safely(() =>
+      el && el.getAttribute
+        ? String(el.getAttribute("title") || el.getAttribute("aria-label") || el.getAttribute("data-title") || "").trim()
+        : ""
+    );
+    if (own) return own;
+    try {
+      const parts = new URL(url, location.href).pathname.split("/").filter(Boolean);
+      const last = parts.length ? parts[parts.length - 1] : "";
+      return last ? decodeURIComponent(last) : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function report(url, extra = {}) {
+    if (!url) return;
+    const abs = url.startsWith("blob:") || url.startsWith("data:") ? url : absolute(url);
+    const key = abs;
+    const now = Date.now();
+    if (reported.has(key) && now - reported.get(key) < REPORT_DEBOUNCE_MS) return;
+    reported.set(key, now);
+
+    post({
+      type: "DETECTED",
+      // blob: URLs are never offered for download; the SW resolves the real
+      // source from observed requests. We still report them so it knows a
+      // player exists in this frame.
+      url: abs,
+      isBlob: abs.startsWith("blob:"),
+      inFrame: window.top !== window,
+      pageUrl: location.href,
+      frameUrl: location.href,
+      // `document.title` is NOT an item name: it travels separately, and only
+      // the cases that really mean the whole page (an unnameable blob player)
+      // fall back to it. An item is named by `itemTitle` or by its own URL.
+      pageTitle: document.title || "",
+      ...extra,
+    });
+  }
+
+  /** True when a URL names a playlist or a media file this build understands. */
+  function looksLikeMedia(url) {
+    return !!url && (MEDIA_EXT_RE.test(url) || PLAYLIST_EXT_RE.test(url));
+  }
+
+  /** True when the URL names a container that carries no video. */
+  function isAudioOnly(url) {
+    return !!url && AUDIO_EXT_RE.test(url);
+  }
+
+  /** A hint for the panel; the service worker's classify() is authoritative. */
+  function kindHint(url) {
+    if (!url) return "";
+    if (/\.m3u8(?:[?#]|$)/i.test(url)) return "hls";
+    if (/\.mpd(?:[?#]|$)/i.test(url)) return "dash";
+    return MEDIA_EXT_RE.test(url) ? "direct" : "";
+  }
+
+  /**
+   * The extra fields every detection carries. Only values we actually have are
+   * included, so the SW never has to guess between "absent", "empty" and NaN.
+   */
+  function meta(url, extra = {}) {
+    const out = { ...extra, audioOnly: extra.audioOnly === true || isAudioOnly(url) };
+    if (!out.kind) out.kind = kindHint(url) || undefined;
+    if (out.kind === undefined) delete out.kind;
+    if (extra.mime) out.contentType = extra.mime;
+    delete out.mime;
+    if (!out.poster) delete out.poster;
+    if (!(typeof out.duration === "number" && out.duration > 0)) delete out.duration;
+    return out;
+  }
+
+  // --- DRM signals ---------------------------------------------------------
+
+  function reportDrm(url, reason) {
+    if (!url) return;
+    const abs = absolute(url);
+    const sig = `${abs}|${reason}`;
+    if (drmReported.has(sig)) return;
+    drmReported.add(sig);
+    post({ type: "DRM_SIGNAL", url: abs, reason, pageUrl: location.href, inFrame: window.top !== window });
+  }
+
+  /** "com.widevine.alpha" -> "widevine"; the name a person recognises. */
+  function keySystemName(keySystem) {
+    const s = String(keySystem || "").toLowerCase();
+    if (s.includes("widevine")) return "widevine";
+    if (s.includes("playready")) return "playready";
+    if (s.includes("clearkey")) return "clearkey";
+    if (s.includes("fairplay")) return "fairplay";
+    return s || "unknown key system";
+  }
+
+  /** The codec string a page asks its SourceBuffer for, when it names a CDM. */
+  function drmMimeName(mime) {
+    const s = String(mime || "").toLowerCase();
+    if (s.includes("widevine")) return "widevine";
+    if (s.includes("playready")) return "playready";
+    return null;
+  }
+
+  /**
+   * The page-side DRM hooks.
+   *
+   * These three calls are how a page actually negotiates a CDM, and they are
+   * often the only signal available for a stream that never fires "encrypted"
+   * on a real element (MSE players attach MediaKeys to the MediaSource rather
+   * than to a <video>). Hooking them is only ever additive: the original
+   * function still runs and still returns its own value, and a rejection still
+   * rejects with the original reason.
+   */
+  function installDrmHooks() {
+    try {
+      const eme = navigator.requestMediaKeySystemAccess;
+      if (typeof eme === "function" && !eme.__npHooked) {
+        const hooked = function (keySystem, configs) {
+          try {
+            if (/widevine|playready|clearkey|fairplay/i.test(String(keySystem))) {
+              reportDrm(location.href, `EME requestMediaKeySystemAccess(${keySystemName(keySystem)})`);
+            }
+          } catch {
+            /* never let detection change the call */
+          }
+          return eme.apply(this, arguments);
+        };
+        hooked.__npHooked = true;
+        navigator.requestMediaKeySystemAccess = hooked;
+      }
+    } catch {
+      /* requestMediaKeySystemAccess is not writable here */
+    }
+
+    try {
+      const proto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+      const setKeys = proto && proto.setMediaKeys;
+      if (typeof setKeys === "function" && !setKeys.__npHooked) {
+        const hooked = function (mediaKeys) {
+          try {
+            if (mediaKeys) {
+              reportDrm(this.currentSrc || this.src, "HTMLMediaElement.setMediaKeys was called (EME/DRM)");
+            }
+          } catch {
+            /* ignore */
+          }
+          return setKeys.apply(this, arguments);
+        };
+        hooked.__npHooked = true;
+        proto.setMediaKeys = hooked;
+      }
+    } catch {
+      /* setMediaKeys is not writable here */
+    }
+
+    try {
+      const proto = window.MediaSource && MediaSource.prototype;
+      const addBuffer = proto && proto.addSourceBuffer;
+      if (typeof addBuffer === "function" && !addBuffer.__npHooked) {
+        const hooked = function (mime) {
+          try {
+            const name = drmMimeName(mime);
+            if (name) reportDrm(location.href, `MediaSource.addSourceBuffer asked for ${name}`);
+          } catch {
+            /* ignore */
+          }
+          return addBuffer.apply(this, arguments);
+        };
+        hooked.__npHooked = true;
+        proto.addSourceBuffer = hooked;
+      }
+    } catch {
+      /* addSourceBuffer is not writable here */
+    }
+  }
+
+  function watchForDrm(el, src) {
+    if (el.__npDrmWatched) return;
+    el.__npDrmWatched = true;
+
+    // The Encrypted Media Extensions event: the definitive DRM signal.
+    el.addEventListener("encrypted", () => {
+      reportDrm(el.currentSrc || el.src, 'media element fired the "encrypted" event (EME)');
+    });
+
+    // A player that marks its own element. Cheap to read, and it is what the
+    // page itself believes about the stream.
+    try {
+      if (el.hasAttribute && el.hasAttribute("data-drm")) {
+        reportDrm(src || el.currentSrc || el.src, "the element carries a data-drm attribute");
+      }
+    } catch {
+      /* ignore */
+    }
+
+    // mediaKeys being set means the page negotiated a CDM (licence server).
+    // Poll briefly rather than continuously.
+    let checks = 0;
+    const timer = setInterval(() => {
+      checks++;
+      try {
+        if (el.mediaKeys) {
+          reportDrm(el.currentSrc || el.src, "HTMLMediaElement.mediaKeys is set (EME/DRM)");
+          clearInterval(timer);
+        }
+      } catch {
+        /* ignore */
+      }
+      if (checks > 20) clearInterval(timer); // ~10s of watching is plenty
+    }, 500);
+  }
+
+  // --- Element scanning ----------------------------------------------------
+
+  /**
+   * Walk elements, descending into open shadow roots too.
+   *
+   * The budget stops one pathological page (a 200k-node spreadsheet, say) from
+   * turning a scan pass into a visible freeze: a pass runs on every DOM mutation
+   * burst, and there are nine of them.
+   */
+  function* deepElements(root, budget = { left: MAX_WALK }) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let node = walker.currentNode;
+    while (node) {
+      if (--budget.left < 0) return;
+      yield node;
+      if (node.shadowRoot) yield* deepElements(node.shadowRoot, budget);
+      node = walker.nextNode();
+    }
+  }
+
+  function srcOf(el) {
+    // <source> exposes .src; <video> prefers currentSrc once playing.
+    return el.currentSrc || el.src || el.getAttribute("src") || "";
+  }
+
+  /** One element can never break a whole pass. */
+  function safely(fn) {
+    try {
+      return fn();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * A media element and its <source> children.
+   *
+   * <track> children are deliberately skipped: a subtitle file is not a video,
+   * and offering one for download is worse than missing it.
+   */
+  function scanMediaElement(el) {
+    const tag = el.tagName;
+    const src = srcOf(el);
+    const duration = Number.isFinite(el.duration) ? el.duration : 0;
+    const poster = safely(() => el.poster || el.getAttribute("poster") || "") || "";
+    const label = labelFor(el, src);
+    if (src) {
+      report(src, meta(src, { element: tag, duration, poster, itemTitle: label, mime: el.getAttribute && el.getAttribute("type") }));
+    }
+    watchForDrm(el, src);
+
+    for (const s of safely(() => el.querySelectorAll("source")) || []) {
+      const ssrc = safely(() => s.src || s.getAttribute("src"));
+      if (!ssrc) continue;
+      report(
+        ssrc,
+        meta(ssrc, {
+          element: "SOURCE",
+          mime: safely(() => s.getAttribute("type")) || "",
+          poster,
+          duration,
+          itemTitle: label || labelFor(s, ssrc),
+        })
+      );
+    }
+  }
+
+  function scan() {
+    try {
+      for (const el of deepElements(document.documentElement || document)) {
+        const tag = el.tagName;
+        safely(() => {
+          if (tag === "VIDEO" || tag === "AUDIO") {
+            scanMediaElement(el);
+          } else if (tag === "SOURCE") {
+            // Handled from the parent: an orphan <source> names nothing.
+          } else if (tag === "A") {
+            const href = el.getAttribute("href");
+            if (href && looksLikeMedia(href)) report(href, meta(href, { element: "A" }));
+          } else if (tag === "IFRAME") {
+            // Only the frame's own src, and only when it names media. We never
+            // fetch a cross-origin frame: that is the page's business, not ours.
+            const src = el.getAttribute("src");
+            if (src && looksLikeMedia(src)) report(src, meta(src, { element: "IFRAME" }));
+          } else if (tag === "LINK") {
+            const rel = (el.getAttribute("rel") || "").toLowerCase();
+            if (rel === "preload" || rel === "prefetch" || rel === "video" || rel === "audio") {
+              const as = (el.getAttribute("as") || "").toLowerCase();
+              const href = el.getAttribute("href");
+              if (href && (as === "video" || as === "audio" || looksLikeMedia(href))) {
+                report(href, meta(href, { element: "LINK", mime: el.getAttribute("type") || "" }));
+              }
+            }
+          }
+        });
+      }
+    } catch {
+      // A hostile page can throw from TreeWalker (detached roots, etc.).
+    }
+  }
+
+  // --- Structured data and metadata hints ----------------------------------
+
+  /** Walk a JSON-LD value looking for a URL under one of the media keys. */
+  function jsonLdUrls(node, out) {
+    if (out.length > 20) return;
+    if (Array.isArray(node)) {
+      for (const v of node) jsonLdUrls(v, out);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    const type = String(node["@type"] || "");
+    const mediaNode = /VideoObject|AudioObject|Clip|Movie|TVEpisode|MusicRecording|MediaObject/i.test(type);
+    for (const key of ["contentUrl", "embedUrl", "url"]) {
+      const v = node[key];
+      if (typeof v === "string" && v && (looksLikeMedia(v) || mediaNode)) {
+        out.push({ url: v, via: `JSON-LD ${type || "@graph"}.${key}` });
+      }
+    }
+    for (const v of Object.values(node)) {
+      if (v && typeof v === "object") jsonLdUrls(v, out);
+    }
+  }
+
+  function scanStructuredData() {
+    let scripts;
+    try {
+      scripts = document.querySelectorAll('script[type="application/ld+json"]');
+    } catch {
+      return;
+    }
+    const limit = Math.min(scripts.length, MAX_JSONLD);
+    for (let i = 0; i < limit; i++) {
+      const text = scripts[i].textContent;
+      if (!text) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        continue; // a malformed block is the page's problem, not ours
+      }
+      const urls = [];
+      safely(() => jsonLdUrls(parsed, urls));
+      for (const hit of urls) report(hit.url, meta(hit.url, { element: "JSONLD", via: hit.via }));
+    }
+  }
+
+  // og:video and twitter:player:stream are the two places a page states its
+  // media URL outside the DOM. Precomputed, because a scan pass runs often.
+  const META_SELECTORS = [
+    ["video", 'meta[property="og:video"],meta[property="og:video:url"]'],
+    ["video", 'meta[property="og:video:secure_url"]'],
+    ["audio", 'meta[property="og:audio"],meta[property="og:audio:url"]'],
+    ["audio", 'meta[property="og:audio:secure_url"]'],
+    ["video", 'meta[name="twitter:player:stream"]'],
+  ];
+
+  function scanMetadata() {
+    for (const [kind, selector] of META_SELECTORS) {
+      const els = safely(() => document.querySelectorAll(selector)) || [];
+      for (const el of els) {
+        const url = safely(() => el.getAttribute("content"));
+        if (!url) continue;
+        const type = safely(() => el.getAttribute("property") || el.getAttribute("name")) || "meta";
+        if (kind === "audio") {
+          report(url, meta(url, { element: "META", kind: "audio", via: type, audioOnly: true }));
+        } else {
+          report(url, meta(url, { element: "META", via: type }));
+        }
+      }
+    }
+  }
+
+  // --- Resource Timing -----------------------------------------------------
+
+  // Requests a player pipeline is likely to have made. This is only a pre-
+  // filter: the extension test in scanResourceTiming() is the gate that keeps a
+  // JSON API call from turning into a "video" row, so both conditions must hold.
+  const MEDIA_INITIATORS = new Set(["video", "audio", "xmlhttprequest", "fetch", "other"]);
+
+  let timingSeen = new Set();
+  function scanResourceTiming() {
+    try {
+      const entries = performance.getEntriesByType("resource");
+      const limit = Math.min(entries.length, MAX_RESOURCE_ENTRIES);
+      for (let i = 0; i < limit; i++) {
+        const e = entries[i];
+        const name = e.name;
+        if (!name) continue;
+        // This is what finds a playlist or a file the DOM no longer shows — a
+        // player that fetched its stream through XHR/fetch before this script
+        // was injected leaves nothing but these entries behind.
+        if (!MEDIA_INITIATORS.has(e.initiatorType) || !looksLikeMedia(name)) continue;
+        if (timingSeen.has(name)) continue;
+        timingSeen.add(name);
+        report(name, meta(name, { element: "RESOURCE_TIMING", source: "performance", size: e.transferSize || 0 }));
+      }
+    } catch {
+      /* performance API unavailable */
+    }
+  }
+
+  // --- MutationObserver ----------------------------------------------------
+
+  let scheduled = null;
+  function scheduleScan() {
+    if (scheduled) return;
+    scheduled = setTimeout(() => {
+      scheduled = null;
+      pass();
+    }, 300);
+  }
+
+  function pass() {
+    scan();
+    scanStructuredData();
+    scanMetadata();
+    scanResourceTiming();
+  }
+
+  function startObserver() {
+    const obs = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === "attributes") return scheduleScan();
+        if (m.addedNodes && m.addedNodes.length) return scheduleScan();
+      }
+    });
+    obs.observe(document.documentElement || document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["src", "srcset", "data-src"],
+    });
+    return obs;
+  }
+
+  // --- Message handling ----------------------------------------------------
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || !msg.type) return false;
+
+    if (msg.type === "SCAN_NOW") {
+      // Explicit user action or SW re-detection after an expired URL.
+      pass();
+      sendResponse({ ok: true, frameUrl: location.href });
+      return true;
+    }
+
+    if (msg.type === "GET_FRAME_INFO") {
+      sendResponse({ ok: true, pageUrl: location.href, title: document.title, inFrame: window.top !== window });
+      return true;
+    }
+
+    return false;
+  });
+
+  // --- Boot ----------------------------------------------------------------
+
+  // Media events that tell us the real currentSrc even when the page sets it
+  // from JavaScript after our first scan.
+  ["loadedmetadata", "durationchange", "play", "emptied"].forEach((evt) => {
+    document.addEventListener(
+      evt,
+      (e) => {
+        const t = e.target;
+        if (t && (t.tagName === "VIDEO" || t.tagName === "AUDIO")) {
+          const src = srcOf(t);
+          if (src) {
+            report(
+              src,
+              meta(src, {
+                element: t.tagName,
+                duration: Number.isFinite(t.duration) ? t.duration : 0,
+                poster: safely(() => t.poster) || "",
+                mime: t.getAttribute && t.getAttribute("type"),
+              })
+            );
+          }
+          watchForDrm(t, src);
+        }
+      },
+      true
+    );
+  });
+
+  // One hook installation per frame, before any scan: a page that negotiates a
+  // CDM during load must find the hook already in place.
+  installDrmHooks();
+
+  // Replace the local extension literals with the canonical ones. Asynchronous
+  // and best-effort: the passes below already run against the local copy.
+  adoptExtensions();
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", pass);
+  } else {
+    pass();
+  }
+
+  startObserver();
+
+  // A few timed passes catch players that build their DOM late.
+  let passes = 0;
+  const periodic = setInterval(() => {
+    pass();
+    if (++passes >= 8) clearInterval(periodic);
+  }, 1200);
+})();

@@ -1,0 +1,857 @@
+/* ---------------------------------------------------------------------------
+   NPP — NerdyPrince Player.
+
+   The screening room for the panel's preview overlay: a 16/9 projection frame
+   with a sprocket rail, a two-row transport deck, and nothing else. Colours,
+   sizes, radii, shadows and durations all come from tokens.css; the only
+   values invented here are geometry (chip sizes, rail pitch, strip height) and
+   they are declared once, as --npp-*, below.
+
+   Crafted with NP Developer by Nerdy Prince
+   --------------------------------------------------------------------------- */
+
+.npp-root {
+  /* Geometry only — no colour, shadow or duration is defined at this level. */
+  --npp-chip: var(--space-8);
+  --npp-icon: 18px;
+  --npp-playhead-w: 3px;
+  --npp-rail-h: var(--space-1);
+  --npp-scrub-h: var(--space-4);
+  --npp-perf: var(--space-2);
+  --npp-perf-w: var(--border-w);
+  --npp-strip: var(--space-3);
+  --npp-strip-h: calc(var(--npp-strip) * 0.5);
+  --npp-vol-w: var(--space-16);
+  --npp-deck-pad: var(--space-2);
+  --npp-row-gap: var(--space-1);
+  --npp-col-gap: var(--space-2);
+
+  position: relative;
+  display: block;
+  inline-size: 100%;
+  color: var(--text);
+  background: var(--bg);
+  border: var(--border-w) solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  font: 400 var(--text-md) / var(--leading-body) var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  isolation: isolate;
+  contain: layout style;
+}
+
+/* --- stage ---------------------------------------------------------------- */
+
+.npp-stage {
+  position: relative;
+  display: block;
+  inline-size: 100%;
+  aspect-ratio: 16 / 9;
+  /* A side panel is tall and narrow: keep the whole frame in view, centred. */
+  max-block-size: 46vh;
+  margin-inline: auto;
+  background: var(--bg);
+  overflow: hidden;
+  isolation: isolate;
+  /* The deck below adapts to the width it is actually given, not to the
+     viewport: the panel can be dragged narrow while the page stays wide. */
+  container-type: inline-size;
+  container-name: npp-stage;
+}
+
+.npp-video {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  inline-size: 100%;
+  block-size: 100%;
+  /* contain, never fill: the picture letterboxes inside its own frame. */
+  object-fit: contain;
+  background: var(--bg);
+}
+
+/* --- sprocket rail --------------------------------------------------------
+   A repeating 1px accent tick along the top and bottom edge, one strip of
+   holes tall: enough to read as film transport, quiet enough to ignore. */
+
+.npp-film {
+  position: absolute;
+  inset-inline: 0;
+  z-index: 4;
+  block-size: var(--npp-strip);
+  pointer-events: none;
+  opacity: 0.45;
+  background-image: repeating-linear-gradient(
+    to right,
+    var(--accent) 0 var(--npp-perf-w),
+    transparent var(--npp-perf-w) var(--npp-perf)
+  );
+  background-size: 100% var(--npp-strip-h);
+  background-position: center;
+  background-repeat: no-repeat;
+  transition: opacity var(--dur-slow) var(--ease-out);
+}
+
+.npp-film--top {
+  inset-block-start: 0;
+  border-block-end: var(--border-w) solid var(--line);
+}
+
+.npp-film--bottom {
+  inset-block-end: 0;
+  border-block-start: var(--border-w) solid var(--line);
+}
+
+.npp-root.is-chrome-hidden .npp-film {
+  opacity: 0.22;
+}
+
+/* --- poster / notice ------------------------------------------------------ */
+
+.npp-poster {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+  text-align: center;
+  background-image:
+    repeating-linear-gradient(
+      to right,
+      var(--raster) 0 var(--border-w),
+      transparent var(--border-w) var(--space-6)
+    ),
+    repeating-linear-gradient(
+      to bottom,
+      var(--raster) 0 var(--border-w),
+      transparent var(--border-w) var(--space-6)
+    );
+  transition: opacity var(--dur-base) var(--ease-out), visibility var(--dur-base) var(--ease-out);
+}
+
+.npp-root.is-ready .npp-poster {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.npp-poster-box {
+  display: grid;
+  justify-items: center;
+  gap: var(--space-2);
+  max-inline-size: 32rem;
+}
+
+.npp-art {
+  inline-size: var(--space-16);
+  block-size: var(--space-16);
+  color: var(--text-muted);
+  opacity: 0.8;
+}
+
+.npp-root.is-error .npp-art {
+  color: var(--danger);
+}
+
+.npp-poster-line {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: var(--leading-label);
+  color: var(--text-muted);
+}
+
+.npp-root.is-error .npp-poster-line {
+  color: var(--text);
+}
+
+.npp-code {
+  display: inline-flex;
+  align-items: center;
+  padding-inline: var(--space-2);
+  padding-block: var(--space-1);
+  border: var(--border-w) solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: var(--track-label);
+  color: var(--danger);
+  background: var(--bad-bg);
+}
+
+.npp-code[hidden],
+.npp-replay[hidden] {
+  display: none;
+}
+
+.npp-replay {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.npp-replay-icon {
+  inline-size: var(--text-lg);
+  block-size: var(--text-lg);
+}
+
+/* --- buffering ------------------------------------------------------------ */
+
+.npp-buffer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: var(--space-2);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity var(--dur-base) var(--ease-out), visibility var(--dur-base) var(--ease-out);
+}
+
+.npp-root.is-buffering .npp-buffer {
+  opacity: 1;
+  visibility: visible;
+}
+
+.npp-ring {
+  inline-size: var(--space-8);
+  block-size: var(--space-8);
+  border: var(--border-w) solid var(--line-strong);
+  border-block-start-color: var(--accent);
+  border-radius: var(--radius-pill);
+  animation: npp-spin var(--dur-slow) linear infinite;
+}
+
+@keyframes npp-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+.npp-buffer-label {
+  margin: 0;
+  font-size: var(--text-xs);
+  letter-spacing: var(--track-label);
+  color: var(--text-muted);
+}
+
+/* --- chrome --------------------------------------------------------------- */
+
+.npp-chrome {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  /* One column, and it may shrink below the deck's min-content: the chrome is
+     an overlay clamped to the frame, never wider than the picture under it. */
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr auto;
+  opacity: 1;
+  visibility: visible;
+  /* The frame is an overlay: it must not eat clicks meant for the poster
+     beneath it, so only its own bars are interactive. */
+  pointer-events: none;
+  transition: opacity var(--dur-slow) var(--ease-out), visibility var(--dur-slow) var(--ease-out);
+}
+
+.npp-chrome > * {
+  pointer-events: auto;
+}
+
+.npp-root.is-chrome-hidden .npp-chrome {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.npp-root.is-chrome-hidden .npp-chrome > * {
+  pointer-events: none;
+}
+
+.npp-topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-inline-size: 0;
+  padding-inline: var(--npp-deck-pad);
+  padding-block: var(--npp-deck-pad);
+  background-image: linear-gradient(to bottom, var(--scrim), transparent);
+}
+
+.npp-spacer {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.npp-title {
+  min-inline-size: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.npp-live {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  padding-inline: var(--space-2);
+  padding-block: var(--space-1);
+  border: var(--border-w) solid var(--accent-line);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--text-xs);
+  letter-spacing: var(--track-label);
+}
+
+.npp-live[hidden] {
+  display: none;
+}
+
+.npp-live-dot {
+  inline-size: var(--space-1);
+  block-size: var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  animation: npp-live-pulse calc(var(--dur-slow) * 4) var(--ease-out) infinite;
+}
+
+@keyframes npp-live-pulse {
+  50% {
+    opacity: 0.2;
+  }
+}
+
+.npp-live-time {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --- transport deck ------------------------------------------------------- */
+
+.npp-transport {
+  align-self: end;
+  display: grid;
+  gap: var(--npp-row-gap);
+  min-inline-size: 0;
+  padding-inline: var(--npp-deck-pad);
+  padding-block: var(--npp-deck-pad);
+  background-image: linear-gradient(to top, var(--scrim), transparent);
+  transition: background-color var(--dur-base) var(--ease-out);
+}
+
+/* Persistent slim variant: while the pointer is on the deck the bar keeps a
+   surface of its own, so the controls never sit on bare picture. */
+.npp-root:has(.npp-chrome:hover) .npp-transport,
+.npp-root:has(.npp-chrome:focus-within) .npp-transport {
+  background: var(--surface-2);
+  border-start-start-radius: var(--radius-sm);
+  border-start-end-radius: var(--radius-sm);
+}
+
+.npp-row {
+  display: flex;
+  align-items: center;
+  gap: var(--npp-col-gap);
+  min-inline-size: 0;
+}
+
+/* --- deck adaptation ------------------------------------------------------
+   The deck holds eight chips and a timecode; a narrow frame cannot fit them at
+   the roomy gap. Tighten the gap first, then retire the frame-step chips —
+   which are the only controls whose function survives on the arrow keys. */
+
+@container npp-stage (max-width: 340px) {
+  .npp-transport {
+    --npp-col-gap: var(--space-1);
+  }
+}
+
+@container npp-stage (max-width: 296px) {
+  .npp-btn--frame {
+    display: none;
+  }
+}
+
+@container npp-stage (max-width: 268px) {
+  .npp-transport {
+    --npp-vol-w: var(--space-8);
+  }
+}
+
+/* --- scrubber ------------------------------------------------------------- */
+
+.npp-scrub {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+  block-size: var(--npp-scrub-h);
+  cursor: pointer;
+  touch-action: none;
+}
+
+/* A 4px rail is a hard thing to hit: the row keeps its 16px height, but a
+   transparent band borrows the row gap above and below to give the pointer a
+   24px target. Both bands are deck padding — no other control is covered. */
+.npp-scrub::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block: calc(var(--npp-row-gap) * -1);
+}
+
+.npp-root.is-live .npp-scrub {
+  display: none;
+}
+
+.npp-scrub[aria-disabled="true"] {
+  cursor: default;
+}
+
+.npp-rail {
+  position: relative;
+  inline-size: 100%;
+  block-size: var(--npp-rail-h);
+  border-radius: var(--radius-pill);
+  background: var(--line);
+}
+
+/* Decile ticks: nine labels printed on the rail, drawn as one gradient so no
+   node exists just to be a vertical line. */
+.npp-marks {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  pointer-events: none;
+  background-image: repeating-linear-gradient(
+    to right,
+    var(--text) 0 var(--border-w),
+    transparent var(--border-w) 10%
+  );
+  background-size: 100% 100%;
+  opacity: 0.18;
+}
+
+.npp-buffered {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-radius: var(--radius-pill);
+  background: var(--line-strong);
+  pointer-events: none;
+}
+
+.npp-played {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  pointer-events: none;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.npp-root.is-scrubbing .npp-played {
+  background: var(--accent-hover);
+}
+
+/* Loading sweep: exists only while nothing is buffered yet, so it never
+   shares a node with the live buffered range. */
+.npp-skeleton {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  inline-size: 30%;
+  border-radius: var(--radius-pill);
+  background: var(--line-strong);
+  opacity: 0;
+  visibility: hidden;
+}
+
+.npp-root.is-buffering .npp-skeleton {
+  opacity: 1;
+  visibility: visible;
+  animation: npp-sweep calc(var(--dur-slow) * 4) var(--ease-out) infinite;
+}
+
+@keyframes npp-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
+.npp-playhead {
+  position: absolute;
+  inset-block-start: 50%;
+  inline-size: var(--npp-playhead-w);
+  block-size: var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: var(--shadow-1);
+  transform: translateY(-50%) translateX(-50%);
+  pointer-events: none;
+}
+
+[dir="rtl"] .npp-playhead {
+  transform: translateY(-50%) translateX(50%);
+}
+
+.npp-scrub:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: var(--space-1);
+  border-radius: var(--radius-sm);
+}
+
+.npp-bubble {
+  position: absolute;
+  inset-block-end: calc(100% + var(--space-1));
+  inline-size: max-content;
+  padding-inline: var(--space-2);
+  padding-block: var(--space-1);
+  border: var(--border-w) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  transform: translateX(-50%);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--dur-fast) var(--ease-out), visibility var(--dur-fast) var(--ease-out);
+}
+
+[dir="rtl"] .npp-bubble {
+  transform: translateX(50%);
+}
+
+.npp-bubble.is-shown {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* --- buttons -------------------------------------------------------------- */
+
+.npp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  min-inline-size: var(--npp-chip);
+  block-size: var(--npp-chip);
+  margin: 0;
+  padding: 0;
+  border: var(--border-w) solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.npp-btn--chip {
+  min-inline-size: auto;
+  padding-inline: var(--space-2);
+}
+
+.npp-btn--on {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-text);
+}
+
+.npp-btn--primary {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.npp-btn--retry {
+  min-inline-size: auto;
+  block-size: auto;
+  padding-inline: var(--space-3);
+  padding-block: var(--space-2);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--text-sm);
+}
+
+.npp-btn[hidden] {
+  display: none;
+}
+
+.npp-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+}
+
+.npp-btn--primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.npp-btn:active:not(:disabled) {
+  transform: translateY(var(--border-w));
+}
+
+.npp-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.npp-ico {
+  inline-size: var(--npp-icon);
+  block-size: var(--npp-icon);
+  flex: none;
+}
+
+/* Drawing style lives on a modifier, never on the base class: a filled glyph
+   and an outlined one need genuinely different paint, and CSS on the element
+   outranks the presentation attributes the markup carries. */
+.npp-ico--line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.npp-ico--solid {
+  fill: currentColor;
+  stroke: none;
+}
+
+/* --- volume --------------------------------------------------------------- */
+
+.npp-vol {
+  inline-size: var(--npp-vol-w);
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* --- timecodes ------------------------------------------------------------ */
+
+.npp-time {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--track-label);
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.npp-time--now {
+  color: var(--text);
+}
+
+.npp-time-sep {
+  opacity: 0.5;
+}
+
+.npp-root.is-live .npp-time-sep,
+.npp-root.is-live .npp-time--dur {
+  display: none;
+}
+
+/* --- rate menu ------------------------------------------------------------ */
+
+.npp-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.npp-rate-label {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+}
+
+.npp-menu {
+  position: absolute;
+  inset-block-end: calc(100% + var(--space-1));
+  inset-inline-start: 0;
+  z-index: 6;
+  display: grid;
+  gap: var(--border-w);
+  min-inline-size: var(--space-16);
+  padding: var(--space-1);
+  border: var(--border-w) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-2);
+}
+
+.npp-menu[hidden] {
+  display: none;
+}
+
+.npp-menu-item {
+  justify-content: flex-start;
+  inline-size: 100%;
+  min-inline-size: auto;
+  block-size: auto;
+  padding-inline: var(--space-2);
+  padding-block: var(--space-1);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+}
+
+.npp-menu-item.is-on {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+/* --- signature ------------------------------------------------------------ */
+
+.npp-sign {
+  position: absolute;
+  inset-block-end: var(--space-2);
+  inset-inline-end: var(--space-2);
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: var(--track-label);
+  color: var(--text-muted);
+  opacity: 0.65;
+  pointer-events: none;
+  transition: opacity var(--dur-base) var(--ease-out);
+}
+
+.npp-sign .npp-ico {
+  inline-size: var(--text-sm);
+  block-size: var(--text-sm);
+  color: var(--accent);
+}
+
+.npp-root:hover .npp-sign {
+  opacity: 1;
+}
+
+.npp-root.is-chrome-hidden .npp-sign {
+  opacity: 0;
+}
+
+/* --- shortcuts sheet ------------------------------------------------------ */
+
+.npp-keys {
+  position: absolute;
+  inset-block-start: var(--space-3);
+  inset-inline-end: var(--space-3);
+  z-index: 7;
+  max-inline-size: calc(100% - var(--space-6));
+  padding: var(--space-3);
+  border: var(--border-w) solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-3);
+  text-align: start;
+}
+
+.npp-keys[hidden] {
+  display: none;
+}
+
+.npp-keys-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-xs);
+  letter-spacing: var(--track-label);
+  color: var(--text-muted);
+}
+
+.npp-keys-list {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.npp-keys-list dt {
+  display: flex;
+  gap: var(--space-1);
+}
+
+.npp-keys-list dd {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.npp-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: var(--space-4);
+  block-size: var(--space-4);
+  padding-inline: var(--space-1);
+  border: var(--border-w) solid var(--line-strong);
+  border-block-end-width: calc(var(--border-w) * 2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1;
+  color: var(--text);
+}
+
+/* --- fullscreen and picture-in-picture ------------------------------------ */
+
+/* In fullscreen the frame follows the viewport and the video still letterboxes
+   inside it, so the picture is never stretched. */
+.npp-root:fullscreen .npp-stage {
+  max-block-size: none;
+  block-size: 100%;
+  aspect-ratio: auto;
+}
+
+.npp-root.is-pip .npp-stage {
+  visibility: hidden;
+}
+
+/* --- selection ------------------------------------------------------------ */
+
+.npp-root ::selection {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+/* --- reduced motion ------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .npp-ring {
+    animation: none;
+    border-block-start-color: var(--accent);
+  }
+
+  .npp-live-dot {
+    animation: none;
+  }
+
+  .npp-root.is-buffering .npp-skeleton {
+    animation: none;
+    inline-size: 100%;
+    opacity: 0.5;
+  }
+}
