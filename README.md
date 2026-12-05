@@ -10,6 +10,26 @@
   <a href="https://x.com/Nerdy_Prince1"><img alt="X" src="https://img.shields.io/badge/X-%40Nerdy_Prince1-000000?style=flat-square&logo=x&logoColor=white"></a>
 </p>
 
+## English
+
+**NerdyPrince Video Grabber** detects and downloads videos on any page — direct files, **HLS** (with **AES-128** decryption) and **static DASH** (with audio muxing) — plus **live HLS recording**, all inside a Persian side-panel UI (the “Signal Deck” theme).
+
+- **Detection** — `<video>`/`<audio>`/`<source>`, late insertion, open shadow roots, iframes, Resource Timing, JSON-LD, meta tags and DRM signals.
+- **Verified downloads** — every segment is checked (HTTP 200/206, TS sync bytes, MP4 `moov`) before it is handed to `chrome.downloads`; nothing is left to guesswork.
+- **Stream to disk** — segments are written straight to OPFS, so a whole file never sits in RAM, and **Resume** continues from the exact failed segment.
+- **Live HLS recording** — playlists without `EXT-X-ENDLIST` can be snapshot-downloaded or recorded to the end, with media-sequence de-duplication and user caps.
+- **Honest limits** — DRM (Widevine/PlayReady/FairPlay) is never bypassed; such items are reported with a reason instead of failing silently.
+
+**Install (unpacked):** download the latest **Release**, unzip, open `chrome://extensions`, enable *Developer mode*, click **Load unpacked**, then click the toolbar icon to open the **side panel** (Chrome 116+).
+
+**Tests:** `npm test` (110 unit tests) · `npm run test:e2e` (real-Chromium smoke + acceptance).
+
+**Links:** [Repository](https://github.com/Nerdy-Prince/nerdyprince-video-grabber) · [Issues](https://github.com/Nerdy-Prince/nerdyprince-video-grabber/issues) · [Nerdy Prince on GitHub](https://github.com/Nerdy-Prince) · [@Nerdy_Prince1 on X](https://x.com/Nerdy_Prince1)
+
+---
+
+## فارسی
+
 **ساختهٔ [Nerdy Prince](https://github.com/Nerdy-Prince)** · **X: [@Nerdy_Prince1](https://x.com/Nerdy_Prince1)** · **مخزن: [nerdyprince-video-grabber](https://github.com/Nerdy-Prince/nerdyprince-video-grabber)**
 
 > اسکن هر صفحه برای فایل‌ها و استریم‌های ویدیویی، دانلود واقعی و تأییدشده (مستقیم، HLS با AES-128، DASH ایستا با ادغام صدا)، **ضبط جریان زندهٔ HLS**، پنل کناری فارسی با تم «Signal Deck»، پیش‌نمایش کوچک بی‌صدا روی هاور، اتاق نمایش حرفه‌ای، واترمارک NerdyPrince، و کارهای قابل‌ادامه بعد از بستن پنل یا ری‌استارت مرورگر.
@@ -160,4 +180,4 @@ npm run fixtures      # ساخت دوبارهٔ fixtureها
 
 ---
 
-Built with NP Developer · by Nerdy Prince
+Built with NP Developer · by [Nerdy Prince](https://github.com/Nerdy-Prince) · [𝕏 @Nerdy_Prince1](https://x.com/Nerdy_Prince1)
