@@ -123,7 +123,7 @@ try {
   `);
   // Detection is proven through chrome.storage.session, which is where the
   // worker puts it. The page's own globals are useless here: the content script
-  // runs in an isolated world, so window.__npVideoGrabberLoaded is invisible.
+  // runs in an isolated world, so window.__npMagpieLoaded is invisible.
   check("the content script detected media on the page", typeof scan === "number" && scan > 0, `${scan} items`);
 
   const variants = await driver.evaluate(`

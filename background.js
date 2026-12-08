@@ -23,6 +23,18 @@ const SCAN_PREFIX = "scan:";
 const JOBS_KEY = "jobs";
 const SETTINGS_KEY = "settings";
 const DNR_PREFIX = "dnr:";
+/**
+ * Pending download handoffs, keyed by downloadId.
+ *
+ * These live in `storage.session`, not in a module variable, because the
+ * service worker is evicted after ~30s idle and this map is what connects a
+ * finished `chrome.downloads` entry back to its job. Kept in memory, an
+ * eviction during a download meant `onChanged` fired for an id nobody knew and
+ * the job sat in `finalizing` forever. The session area is the right scope: a
+ * download cannot outlive the browser session it started in.
+ */
+const BLOBS_KEY = "blobUrls";
+const DNR_SEQ_KEY = "dnrSeq";
 
 /**
  * How long a job may sit in a running state without the offscreen document
@@ -45,7 +57,7 @@ const RECONCILE_GRACE_MS = 20000;
 const STOP_GRACE_MS = 8000;
 
 const DEFAULTS = {
-  subfolder: "VideoGrabber",
+  subfolder: "Magpie",
   concurrency: 4,
   maxHistory: 200,
   // Live recording caps, copied onto every live job. 0 means "no limit" in
@@ -207,7 +219,13 @@ async function sweepFiles() {
  */
 function applyState(job, to, patch = {}) {
   if (!to || to === job.state) return { ...job, ...patch, updatedAt: Date.now() };
-  if (!canTransition(job.state, to)) return job;
+  if (!canTransition(job.state, to)) {
+    // Dropping an impossible transition keeps the stored state truthful, but it
+    // must not be silent: a swallowed rejection hides a real state-machine bug
+    // (a cancel during verify/finalize, for example, used to vanish here).
+    console.warn(`[magpie] refused transition ${job.state} -> ${to} for job ${job.id}`);
+    return job;
+  }
   return transition(job, to, patch);
 }
 
@@ -484,6 +502,33 @@ async function sendToOffscreen(message) {
 
 let nextRuleId = 1;
 
+/**
+ * Claim a fresh DNR session-rule id.
+ *
+ * A module counter resets to 1 on every service-worker start, but session rules
+ * persist for the whole browser session — so a restarted worker would re-issue
+ * an id that already exists, `addRules` would reject the whole batch, the
+ * `catch` would swallow it, and the job would then fetch its media with no
+ * Referer and fail with a 403. The counter is therefore stored, and it is
+ * seeded past any rule we do not own (a leftover from a previous version).
+ */
+async function claimRuleId() {
+  const stored = (await chrome.storage.session.get(DNR_SEQ_KEY))[DNR_SEQ_KEY] || 0;
+  let id = Math.max(nextRuleId, stored + 1);
+  if (id <= 1) {
+    // First rule this session: make sure we are above anything already present.
+    try {
+      const rules = await chrome.declarativeNetRequest.getSessionRules();
+      id = 1 + rules.reduce((max, r) => Math.max(max, r.id || 0), 0);
+    } catch {
+      /* getSessionRules unavailable: the stored counter is our best effort */
+    }
+  }
+  nextRuleId = id + 1;
+  await chrome.storage.session.set({ [DNR_SEQ_KEY]: id }).catch(() => {});
+  return id;
+}
+
 async function addRefererRule(job) {
   let origin, host;
   try {
@@ -494,7 +539,9 @@ async function addRefererRule(job) {
   }
   if (!host || origin === "null") return null;
 
-  const ruleId = nextRuleId++;
+  // One rule per job: a retry must not leave the previous one behind.
+  await removeRefererRule(job.id);
+  const ruleId = await claimRuleId();
   const rule = {
     id: ruleId,
     priority: 1,
@@ -513,7 +560,8 @@ async function addRefererRule(job) {
 
   try {
     await chrome.declarativeNetRequest.updateSessionRules({ addRules: [rule] });
-  } catch {
+  } catch (e) {
+    console.warn("[magpie] could not add a Referer rule", e);
     return null;
   }
   await chrome.storage.session.set({ [DNR_PREFIX + job.id]: ruleId });
@@ -774,9 +822,12 @@ async function cancelJob(jobId) {
     return job;
   }
 
-  const job = await updateJob(jobId, (j) =>
-    canTransition(j.state, STATE.PAUSED) ? applyState(j, STATE.PAUSED, { note: "cancelled by user" }) : j
-  );
+  const job = await updateJob(jobId, (j) => {
+    if (canTransition(j.state, STATE.PAUSED)) return applyState(j, STATE.PAUSED, { note: "cancelled by user" });
+    // Verifying/finalizing are local, near-instant steps and cannot be paused
+    // without leaving a half-handed-off file; say so instead of doing nothing.
+    return { ...j, note: "finishing locally — this cannot be stopped now" };
+  });
   await removeRefererRule(jobId);
   broadcast({ type: "JOB_UPDATED", jobId });
   return job;
@@ -848,22 +899,34 @@ async function reconcileJobs() {
     changed.push(job.id);
   }
 
-  // A job sitting in `finalizing` whose browser download was interrupted.
+  // A job whose browser download finished (or failed) while the service worker
+  // was asleep. `settleDownload` is the same path the live listener uses, so a
+  // completion that raced an eviction still lands the job in `done`.
   for (const job of Object.values(jobs)) {
     if (job.state !== STATE.FINALIZING || !job.downloadId) continue;
+    let dl = null;
     try {
-      const [dl] = await chrome.downloads.search({ id: job.downloadId });
-      if (dl && dl.state === "interrupted") {
+      [dl] = await chrome.downloads.search({ id: job.downloadId });
+    } catch {
+      continue; // downloads API unavailable
+    }
+    if (!dl) continue;
+    if (dl.state === "complete" || dl.state === "interrupted") {
+      const settled = await settleDownload(job.downloadId, dl.state);
+      if (!settled) {
+        // No pending handoff record (it predates this build, or the session was
+        // cleared): settle the record directly from the browser's own answer so
+        // the job cannot stay stuck on `finalizing` forever.
         await updateJob(job.id, (j) =>
-          applyState(j, STATE.FAILED, {
-            error: { code: ERROR.NETWORK, message: "the browser interrupted the save" },
-            note: "the browser interrupted the save",
-          })
+          dl.state === "complete"
+            ? applyState(j, STATE.DONE, { note: "", error: null })
+            : applyState(j, STATE.FAILED, {
+                error: { code: ERROR.NETWORK, message: "the browser interrupted the save" },
+                note: "the browser interrupted the save",
+              })
         );
         changed.push(job.id);
       }
-    } catch {
-      /* downloads API unavailable */
     }
   }
 
@@ -875,7 +938,96 @@ async function reconcileJobs() {
 // Download handoff: blob URL (created in the offscreen doc) -> chrome.downloads
 // ---------------------------------------------------------------------------
 
-const blobUrls = new Map(); // downloadId -> { blobUrl, jobId }
+/** Pending handoffs, persisted so a service-worker eviction cannot lose them. */
+async function rememberHandoff(downloadId, blobUrl, jobId) {
+  const { [BLOBS_KEY]: map } = await chrome.storage.session.get(BLOBS_KEY);
+  const next = { ...(map || {}), [downloadId]: { blobUrl, jobId, at: Date.now() } };
+  await chrome.storage.session.set({ [BLOBS_KEY]: next }).catch(() => {});
+  return next;
+}
+
+async function recallHandoff(downloadId) {
+  const { [BLOBS_KEY]: map } = await chrome.storage.session.get(BLOBS_KEY);
+  return (map || {})[downloadId] || null;
+}
+
+async function forgetHandoff(downloadId) {
+  const { [BLOBS_KEY]: map } = await chrome.storage.session.get(BLOBS_KEY);
+  if (!map || !(downloadId in map)) return;
+  const next = { ...map };
+  delete next[downloadId];
+  await chrome.storage.session.set({ [BLOBS_KEY]: next }).catch(() => {});
+}
+
+/**
+ * Release a handoff's blob URL and DNR rule in the offscreen document.
+ * Best effort: the offscreen document outlives the service worker but not the
+ * browser, and a blob URL dies with the document that created it anyway.
+ */
+async function releaseHandoff(blobUrl) {
+  try {
+    await chrome.runtime.sendMessage({ type: "OFFSCREEN_RELEASE_BLOB", blobUrl });
+  } catch {
+    try {
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Settle a job once the browser has finished (or failed) writing its file.
+ *
+ * Shared by the live `onChanged` listener and the reconcile sweep, so a
+ * completion that arrived while the service worker was asleep is not lost.
+ */
+async function settleDownload(downloadId, state) {
+  const rec = await recallHandoff(downloadId);
+  if (!rec) return false;
+  await forgetHandoff(downloadId);
+  await removeRefererRule(rec.jobId);
+
+  if (state === "complete") {
+    let filePath = "";
+    try {
+      const [dl] = await chrome.downloads.search({ id: downloadId });
+      filePath = dl ? dl.filename : "";
+    } catch {
+      /* ignore */
+    }
+    await updateJob(rec.jobId, (j) => {
+      const patch = {
+        error: null,
+        note: "",
+        stopping: false,
+        output: { path: filePath, format: j.format, size: j.bytes },
+      };
+      // The browser says the file is on disk, so `done` is the truth even when
+      // the state machine would rather not jump there from `interrupted`.
+      if (canTransition(j.state, STATE.DONE)) return applyState(j, STATE.DONE, patch);
+      return {
+        ...j,
+        ...patch,
+        state: STATE.DONE,
+        updatedAt: Date.now(),
+        history: [...(j.history || []), { state: STATE.DONE, at: Date.now(), note: "saved by the browser" }],
+      };
+    });
+    await sweepFiles();
+  } else {
+    await updateJob(rec.jobId, (j) =>
+      applyState(j, STATE.FAILED, {
+        error: { code: ERROR.NETWORK, message: "the browser interrupted the save" },
+        note: "the browser interrupted the save",
+      })
+    );
+  }
+
+  await releaseHandoff(rec.blobUrl);
+  broadcast({ type: "JOB_UPDATED", jobId: rec.jobId });
+  return true;
+}
 
 async function saveFromOffscreen({ jobId, blobUrl, filename, bytes, format }) {
   const settings = await getSettings();
@@ -891,15 +1043,13 @@ async function saveFromOffscreen({ jobId, blobUrl, filename, bytes, format }) {
       conflictAction: "uniquify",
     });
   } catch (e) {
-    try {
-      await chrome.runtime.sendMessage({ type: "OFFSCREEN_RELEASE_BLOB", blobUrl });
-    } catch {
-      /* the doc may be gone; the blob dies with it */
-    }
+    await releaseHandoff(blobUrl);
     throw e;
   }
 
-  blobUrls.set(downloadId, { blobUrl, jobId });
+  // Persist BEFORE returning: the download can finish, and the worker can be
+  // evicted, before the next line runs.
+  await rememberHandoff(downloadId, blobUrl, jobId);
 
   await updateJob(jobId, (j) => ({
     ...j,
@@ -913,66 +1063,10 @@ async function saveFromOffscreen({ jobId, blobUrl, filename, bytes, format }) {
 }
 
 chrome.downloads.onChanged.addListener(async (delta) => {
-  const rec = blobUrls.get(delta.id);
-  if (!rec || !delta.state) return;
+  if (!delta.state) return;
   const state = delta.state.current;
   if (state !== "complete" && state !== "interrupted") return;
-
-  blobUrls.delete(delta.id);
-  await removeRefererRule(rec.jobId);
-
-  if (state === "complete") {
-    let filePath = "";
-    try {
-      const [dl] = await chrome.downloads.search({ id: delta.id });
-      filePath = dl ? dl.filename : "";
-    } catch {
-      /* ignore */
-    }
-    await updateJob(rec.jobId, (j) => {
-      const patch = {
-        error: null,
-        note: "",
-        stopping: false,
-        output: { path: filePath, format: j.format, size: j.bytes },
-      };
-      // The browser says the file is on disk, so `done` is the truth. Usually the
-      // job is already `finalizing` and the state machine agrees; a stop that
-      // landed in `interrupted` first (the watchdog fired late) would otherwise
-      // be refused and leave a finished file recorded as a failure.
-      if (canTransition(j.state, STATE.DONE)) return applyState(j, STATE.DONE, patch);
-      return {
-        ...j,
-        ...patch,
-        state: STATE.DONE,
-        updatedAt: Date.now(),
-        history: [...(j.history || []), { state: STATE.DONE, at: Date.now(), note: "saved by the browser" }],
-      };
-    });
-    // The OPFS copy is KEPT: the side panel plays a finished download straight
-    // from it (URL.createObjectURL inside the panel), which is what the brief
-    // asks for. It is removed when the job is deleted, when history is cleared,
-    // or by the sweep below once the copy stops being one of the newest.
-    await sweepFiles();
-  } else {
-    await updateJob(rec.jobId, (j) =>
-      applyState(j, STATE.FAILED, {
-        error: { code: ERROR.NETWORK, message: "the browser interrupted the save" },
-        note: "the browser interrupted the save",
-      })
-    );
-  }
-
-  try {
-    await chrome.runtime.sendMessage({ type: "OFFSCREEN_RELEASE_BLOB", blobUrl: rec.blobUrl });
-  } catch {
-    try {
-      URL.revokeObjectURL(rec.blobUrl);
-    } catch {
-      /* ignore */
-    }
-  }
-  broadcast({ type: "JOB_UPDATED", jobId: rec.jobId });
+  await settleDownload(delta.id, state);
 });
 
 // ---------------------------------------------------------------------------
@@ -1143,8 +1237,27 @@ async function runExpiredUrlRecovery(job) {
 // Message router
 // ---------------------------------------------------------------------------
 
+/**
+ * A `sendResponse` that cannot throw.
+ *
+ * The panel can close at any instant, which invalidates the message port; a
+ * later reply then throws "The message port closed before a response was
+ * received". Every async branch below answers through this, so one closed port
+ * cannot take down the whole router.
+ */
+function safeRespond(sendResponse) {
+  return (value) => {
+    try {
+      sendResponse(value);
+    } catch {
+      /* the port is gone; nothing to answer */
+    }
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return false;
+  const reply = safeRespond(sendResponse);
 
   const senderTab = sender.tab ? sender.tab.id : -1;
   const frameId = sender.frameId ?? 0;
@@ -1153,12 +1266,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "DETECTED": {
       const tabId = senderTab >= 0 ? senderTab : msg.tabId;
       if (tabId == null || tabId < 0) {
-        sendResponse({ ok: false, error: "no tab" });
+        reply({ ok: false, error: "no tab" });
         return true;
       }
       addDetected(tabId, { ...msg, frameId }).then(
-        (item) => sendResponse({ ok: true, id: item && item.id }),
-        (e) => sendResponse({ ok: false, error: String(e) })
+        (item) => reply({ ok: true, id: item && item.id }),
+        (e) => reply({ ok: false, error: String(e) })
       );
       return true;
     }
@@ -1166,32 +1279,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "DRM_SIGNAL": {
       const tabId = senderTab >= 0 ? senderTab : msg.tabId;
       markDrm(tabId, msg).then(
-        () => sendResponse({ ok: true }),
-        () => sendResponse({ ok: false })
+        () => reply({ ok: true }),
+        () => reply({ ok: false })
       );
       return true;
     }
 
     case "GET_SCAN": {
       readScan(msg.tabId).then(
-        (s) => sendResponse(s),
-        () => sendResponse({ items: [], updatedAt: 0 })
+        (s) => reply(s),
+        () => reply({ items: [], updatedAt: 0 })
       );
       return true;
     }
 
     case "RESCAN": {
       rescanTab(msg.tabId).then(
-        () => sendResponse({ ok: true }),
-        (e) => sendResponse({ ok: false, error: String(e) })
+        () => reply({ ok: true }),
+        (e) => reply({ ok: false, error: String(e) })
       );
       return true;
     }
 
     case "GET_JOBS": {
       listJobs().then(
-        (jobs) => sendResponse({ jobs: Object.values(jobs).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)) }),
-        () => sendResponse({ jobs: [] })
+        (jobs) => reply({ jobs: Object.values(jobs).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)) }),
+        () => reply({ jobs: [] })
       );
       return true;
     }
@@ -1201,7 +1314,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // makes the three files structurally identical instead of accidentally so:
     // content/detect.js rebuilds its regexes from this reply.
     case "MEDIA_EXTENSIONS": {
-      sendResponse({
+      reply({
         ok: true,
         hls: [...HLS_EXTENSIONS],
         dash: [...DASH_EXTENSIONS],
@@ -1212,8 +1325,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
     case "GET_SETTINGS": {
       getSettings().then(
-        (s) => sendResponse(s),
-        () => sendResponse(DEFAULTS)
+        (s) => reply(s),
+        () => reply(DEFAULTS)
       );
       return true;
     }
@@ -1222,7 +1335,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       (async () => {
         const next = { ...(await getSettings()), ...(msg.settings || {}) };
         await chrome.storage.local.set({ [SETTINGS_KEY]: next });
-        sendResponse(next);
+        reply(next);
       })();
       return true;
     }
@@ -1230,8 +1343,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // ---- variant listing, resolved in the offscreen document --------------
     case "LIST_VARIANTS": {
       sendToOffscreen({ type: "OFFSCREEN_LIST_VARIANTS", url: msg.url }).then(
-        (r) => sendResponse(r || { ok: false, error: "no response" }),
-        (e) => sendResponse({ ok: false, error: String(e) })
+        (r) => reply(r || { ok: false, error: "no response" }),
+        (e) => reply({ ok: false, error: String(e) })
       );
       return true;
     }
@@ -1241,24 +1354,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       startJob(msg).then(
         // startJob answers refusals itself ({ok:false,...}), so pass its answer
         // through untouched rather than wrapping it as a success.
-        (job) => sendResponse(job && job.ok === false ? job : { ok: true, job }),
-        (e) => sendResponse({ ok: false, error: (e && e.message) || String(e) })
+        (job) => reply(job && job.ok === false ? job : { ok: true, job }),
+        (e) => reply({ ok: false, error: (e && e.message) || String(e) })
       );
       return true;
     }
 
     case "RESUME_JOB": {
       resumeJob(msg.jobId).then(
-        (job) => sendResponse(job && job.ok === false ? job : { ok: true, job }),
-        (e) => sendResponse({ ok: false, error: (e && e.message) || String(e) })
+        (job) => reply(job && job.ok === false ? job : { ok: true, job }),
+        (e) => reply({ ok: false, error: (e && e.message) || String(e) })
       );
       return true;
     }
 
     case "CANCEL_JOB": {
       cancelJob(msg.jobId).then(
-        () => sendResponse({ ok: true }),
-        (e) => sendResponse({ ok: false, error: String(e) })
+        () => reply({ ok: true }),
+        (e) => reply({ ok: false, error: String(e) })
       );
       return true;
     }
@@ -1285,13 +1398,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         })
         .then((res) => {
           if (res && res.refused) {
-            sendResponse({ ok: false, error: "این دانلود در جریان است؛ اول متوقفش کنید." });
+            reply({ ok: false, error: "این دانلود در جریان است؛ اول متوقفش کنید." });
             return;
           }
           broadcast({ type: "JOBS_CHANGED" });
-          sendResponse({ ok: true });
+          reply({ ok: true });
         })
-        .catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
+        .catch((e) => reply({ ok: false, error: (e && e.message) || String(e) }));
       return true;
     }
 
@@ -1309,8 +1422,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         .then((dropped) => removeJobFiles(dropped))
         .then(() => {
           broadcast({ type: "JOBS_CHANGED" });
-          sendResponse({ ok: true });
-        });
+          reply({ ok: true });
+        })
+        .catch((e) => reply({ ok: false, error: (e && e.message) || String(e) }));
       return true;
     }
 
@@ -1318,22 +1432,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     case "OFFSCREEN_READY": {
       reconcileJobs().catch(() => {});
       sweepFiles().catch(() => {});
-      sendResponse({ ok: true });
+      reply({ ok: true });
       return true;
     }
 
     case "JOB_PROGRESS": {
       handleProgress(msg).then(
-        () => sendResponse({ ok: true }),
-        () => sendResponse({ ok: false })
+        () => reply({ ok: true }),
+        () => reply({ ok: false })
       );
       return true;
     }
 
     case "JOB_SEGMENT_DONE": {
+      // Video and audio are two independent index spaces. Writing both into one
+      // map meant an audio index N overwrote the video index N, so a resumed
+      // split-audio job fetched the wrong segments — and audio resume was always
+      // empty because nothing ever wrote `audioSegments` at all.
+      const track = msg.track === "audio" ? "audioSegments" : "segments";
       updateJob(msg.jobId, (j) => ({
         ...j,
-        segments: { ...(j.segments || {}), [msg.index]: { done: true, at: Date.now() } },
+        [track]: { ...(j[track] || {}), [msg.index]: { done: true, at: Date.now() } },
         progress: {
           ...j.progress,
           segmentsDone: msg.segmentsDone,
@@ -1344,16 +1463,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       })).then(
         () => {
           broadcast({ type: "JOB_UPDATED", jobId: msg.jobId });
-          sendResponse({ ok: true });
+          reply({ ok: true });
         },
-        () => sendResponse({ ok: false })
+        () => reply({ ok: false })
       );
       return true;
     }
 
     case "JOB_READY_TO_SAVE": {
       saveFromOffscreen(msg).then(
-        (id) => sendResponse({ ok: true, downloadId: id }),
+        (id) => reply({ ok: true, downloadId: id }),
         async (e) => {
           await updateJob(msg.jobId, (j) =>
             applyState(j, STATE.FAILED, {
@@ -1362,7 +1481,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             })
           );
           broadcast({ type: "JOB_UPDATED", jobId: msg.jobId });
-          sendResponse({ ok: false, error: String(e) });
+          reply({ ok: false, error: String(e) });
         }
       );
       return true;
@@ -1372,8 +1491,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // removed. Nothing else to persist: JOB_PROGRESS already carried the state.
     case "JOB_ENDED": {
       removeRefererRule(msg.jobId).then(
-        () => sendResponse({ ok: true }),
-        () => sendResponse({ ok: false })
+        () => reply({ ok: true }),
+        () => reply({ ok: false })
       );
       return true;
     }
@@ -1433,7 +1552,7 @@ function setupContextMenu() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: MENU_ID,
-      title: "Open Video Grabber panel",
+      title: "Open the Magpie panel",
       contexts: ["page", "video", "audio", "link"],
     });
   });

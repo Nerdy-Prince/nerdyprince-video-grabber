@@ -27,7 +27,7 @@ import { pickBestVariant, hlsDrmReasons } from "./classify.mjs";
 import { segmentIv, decryptAes128 } from "./crypto.mjs";
 import { verifyOutput } from "./verify.mjs";
 import { errorCodeForStatus, ERROR, JobError } from "./job.mjs";
-import { fetchWithTimeout, RETRY_DEFAULTS } from "./retry.mjs";
+import { fetchWithTimeout, RETRY_DEFAULTS, readBody, readText, timedChunks } from "./retry.mjs";
 import { muxTracks, extractSamples, parseTracks, HANDLER } from "./mp4.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -128,9 +128,12 @@ function backoff(cfg, attempt) {
 
 /** Read a whole body, enforcing a sane ceiling so a wrong URL cannot OOM us. */
 async function readAll(res, limit = 64 * 1024 * 1024) {
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > limit) throw new JobError(ERROR.UNSUPPORTED_FORMAT, `response larger than ${limit} bytes`);
-  return new Uint8Array(buf);
+  try {
+    return await readBody(res, limit);
+  } catch (e) {
+    if (e && e.code === "UNSUPPORTED_FORMAT") throw new JobError(ERROR.UNSUPPORTED_FORMAT, e.message);
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +160,7 @@ async function readAll(res, limit = 64 * 1024 * 1024) {
  * @throws {JobError} DRM | UNSUPPORTED_FORMAT | HTTP_* | KEY_FETCH_FAILED
  */
 export async function resolveHls(playlistUrl, opts = {}) {
-  const text = (u) => request(u, opts).then((r) => r.text());
+  const text = (u) => request(u, opts).then((r) => readText(r));
 
   const firstText = await text(playlistUrl);
   const first = parsePlaylist(firstText, playlistUrl);
@@ -473,9 +476,17 @@ export async function runHls(plan, store, name, opts = {}) {
         const i = nextFetch++;
         if (i >= total) return;
         if (skip.has(i)) continue;
-        const buf = await fetchOne(plan.segments[i]);
-        ready.set(i, buf);
-        await flush();
+        try {
+          const buf = await fetchOne(plan.segments[i]);
+          ready.set(i, buf);
+          await flush();
+        } catch (err) {
+          // Stop the whole pool on the first failure. Without this every worker
+          // drained its remaining queue before Promise.allSettled surfaced the
+          // error, so a dead stream wasted dozens of requests and time to fail.
+          fatal = err;
+          throw err;
+        }
       }
     };
 
@@ -549,7 +560,7 @@ export async function runLive(plan, store, name, opts = {}) {
 
       // Re-reading every pass is the point: the playlist is the only source of
       // truth about what exists right now.
-      const text = await request(plan.mediaUrl, reqOpts).then((r) => r.text());
+      const text = await request(plan.mediaUrl, reqOpts).then((r) => readText(r));
       const media = parsePlaylist(text, plan.mediaUrl);
       if (!media.segments.length) {
         if (!media.isLive) {
@@ -866,7 +877,9 @@ export async function runDirect(url, store, name, opts = {}) {
     let appended = 0;
 
     const drain = async (res) => {
-      for await (const chunk of chunks(res.body)) {
+      // `timedChunks` gives each read its own idle ceiling: a big file that keeps
+      // streaming is fine, a body that goes silent aborts instead of hanging.
+      for await (const chunk of timedChunks(res, reqOpts.timeoutMs)) {
         await handle.append(chunk);
         appended += chunk.length;
         received = (contentRange ? rangeStart : 0) + appended;
@@ -896,7 +909,7 @@ async function fillTail(url, handle, start, total, reqOpts, onProgress) {
   while (received < total) {
     const res = await request(url, { ...reqOpts, headers: { ...(reqOpts.headers || {}), Range: `bytes=${received}-` } });
     let added = 0;
-    for await (const chunk of chunks(res.body)) {
+    for await (const chunk of timedChunks(res, reqOpts.timeoutMs)) {
       await handle.append(chunk);
       added += chunk.length;
       received += chunk.length;
@@ -927,27 +940,6 @@ function guessDirectFormat(url) {
 function int(v) {
   const n = parseInt(v, 10);
   return Number.isFinite(n) ? n : 0;
-}
-
-/** Yield a fetch body as chunks, for both undici (Node) and browser streams. */
-export async function* chunks(body) {
-  if (!body) return;
-  if (typeof body.getReader === "function") {
-    const reader = body.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return;
-        yield value;
-      }
-    } finally {
-      reader.releaseLock?.();
-    }
-    return;
-  }
-  if (typeof body[Symbol.asyncIterator] === "function") {
-    for await (const c of body) yield c;
-  }
 }
 
 /** Verify the finished output before it is handed to the download stage. */

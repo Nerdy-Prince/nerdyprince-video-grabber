@@ -1,18 +1,18 @@
 {
-  "name": "nerdyprince-video-grabber",
-  "version": "2.1.0",
-  "description": "Detects and downloads videos on any page — direct files, HLS (incl. AES-128) and static DASH — with a side-panel preview, resumable jobs and verified output.",
+  "name": "nerdy-prince-magpie",
+  "version": "3.0.0",
+  "description": "Magpie — collects videos and streams on any page (direct, HLS with AES-128, static DASH) with a side-panel preview, resumable verified downloads and live HLS recording.",
   "main": "background.js",
   "type": "module",
   "author": "Nerdy Prince <https://github.com/Nerdy-Prince> (https://x.com/Nerdy_Prince1)",
-  "license": "ISC",
-  "homepage": "https://github.com/Nerdy-Prince/nerdyprince-video-grabber",
+  "license": "MIT",
+  "homepage": "https://github.com/Nerdy-Prince/nerdy-prince-magpie",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Nerdy-Prince/nerdyprince-video-grabber.git"
+    "url": "git+https://github.com/Nerdy-Prince/nerdy-prince-magpie.git"
   },
   "bugs": {
-    "url": "https://github.com/Nerdy-Prince/nerdyprince-video-grabber/issues"
+    "url": "https://github.com/Nerdy-Prince/nerdy-prince-magpie/issues"
   },
   "keywords": [
     "chrome-extension",
@@ -22,17 +22,20 @@
     "dash",
     "m3u8",
     "aes-128",
-    "side-panel"
+    "side-panel",
+    "magpie"
   ],
   "dependencies": {
     "hls.js": "^1.7.3"
   },
   "scripts": {
-    "test": "node --test tests/core.test.mjs tests/engine.test.mjs tests/dash.test.mjs tests/mp4.test.mjs",
+    "test": "node --test tests/core.test.mjs tests/engine.test.mjs tests/dash.test.mjs tests/mp4.test.mjs tests/store.test.mjs tests/drm.test.mjs tests/hardening.test.mjs",
     "test:e2e": "node tests/e2e/smoke.mjs && node tests/e2e/acceptance.mjs",
     "test:smoke": "node tests/e2e/smoke.mjs",
     "test:acceptance": "node tests/e2e/acceptance.mjs",
-    "fixtures": "node tools/make-fixtures.mjs"
+    "fixtures": "node tools/make-fixtures.mjs",
+    "package": "node tools/package.mjs",
+    "lint": "node tools/lint.mjs"
   },
   "private": true
 }

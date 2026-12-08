@@ -26,7 +26,7 @@ import { parsePlaylist } from "../core/hls.mjs";
 import { hlsDrmReasons, pickBestVariant, sortByQuality } from "../core/classify.mjs";
 import { makeFilename } from "../core/name.mjs";
 
-const store = createOpfsStore("videograbber");
+const store = createOpfsStore("magpie");
 
 // Active jobs in this document. A job missing from here after a wake-up is
 // exactly what the SW treats as interrupted.
@@ -163,13 +163,12 @@ async function listVariants(url) {
 async function runJob(job, signal) {
   const { id, kind } = job;
   const outName = `${id}.bin`;
-  const outFormat = () => (job.kind === "hls" ? (job.planFormat || "ts") : "mp4");
 
   progress(id, { state: STATE.RESOLVING });
 
-  // Fresh URLs for a retried expired-signature job.
-  let url = job.url;
-  if (job.refreshedUrl) url = job.refreshedUrl;
+  // The service worker writes a refreshed URL back to `job.url`; there is no
+  // separate `refreshedUrl` field, and reading one here was dead code.
+  const url = job.url;
 
   if (kind === "hls") return runHlsJob(job, url, outName, signal);
   if (kind === "dash") return runDashJob(job, url, outName, signal);

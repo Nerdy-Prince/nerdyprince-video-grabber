@@ -24,9 +24,23 @@
 // job can re-read the file in the same order the engine produced it.
 // ---------------------------------------------------------------------------
 
+/**
+ * Write the sidecar, merging the debounced and immediate paths.
+ *
+ * `flushMeta(true)` is used at `close()`, so the final state is always on disk
+ * before the handle is released even if a debounce is still pending.
+ */
+
+/**
+ * Write the sidecar, merging the debounced and immediate paths.
+ *
+ * `flushMeta(true)` is used at `close()`, so the final state is always on disk
+ * before the handle is released even if a debounce is still pending.
+ */
+
 const META_SUFFIX = ".meta";
 
-async function rootDir(rootName = "videograbber") {
+async function rootDir(rootName = "magpie") {
   const root = await navigator.storage.getDirectory();
   return root.getDirectoryHandle(rootName, { create: true });
 }
@@ -67,21 +81,24 @@ async function writeMeta(dir, name, meta) {
  * Every write opens the file, seeks to the end, writes and closes. Nothing is
  * held across an await, which is what makes the engine's parallel fetch pool
  * safe against this store.
+ *
+ * The length is carried in `known` rather than read back with `getFile()`:
+ * `getFile()` on a file that has a live writable can deadlock against the
+ * writer's stream, and the caller always knows the previous length.
  */
-async function appendBytes(dir, name, bytes) {
+async function appendBytes(dir, name, bytes, known) {
   const fh = await dir.getFileHandle(name, { create: true });
   const w = await fh.createWritable({ keepExistingData: true });
   try {
-    const size = (await fh.getFile()).size;
-    await w.seek(size);
+    await w.seek(known);
     await w.write(bytes);
-    return size + bytes.length;
+    return known + bytes.length;
   } finally {
     await w.close();
   }
 }
 
-export function createOpfsStore(rootName = "videograbber") {
+export function createOpfsStore(rootName = "magpie") {
   return {
     /**
      * @param {string} name  output file name inside the root directory
@@ -112,6 +129,34 @@ export function createOpfsStore(rootName = "videograbber") {
       // boundary the next segment can follow.
       const recordedSize = Math.min(meta.size, size);
 
+      // The sidecar is rewritten at most once per animation frame's worth of
+      // writes. Serialising the whole growing `seq` array on every segment is
+      // O(n²) storage traffic for an n-segment stream — a long live recording
+      // rewrote megabytes of JSON per second. A short debounce coalesces bursts
+      // while still flushing well within the window a crash could lose.
+      let seqDirty = false;
+      let metaTimer = 0;
+      const flushMeta = async (immediate = false) => {
+        if (immediate) {
+          if (metaTimer) {
+            clearTimeout(metaTimer);
+            metaTimer = 0;
+          }
+          if (!seqDirty) return;
+          seqDirty = false;
+          await writeMeta(dir, name, meta);
+          return;
+        }
+        if (!seqDirty || metaTimer) return;
+        metaTimer = setTimeout(() => {
+          metaTimer = 0;
+          if (!seqDirty) return;
+          seqDirty = false;
+          writeMeta(dir, name, meta).catch(() => {});
+        }, 250);
+        metaTimer.unref?.();
+      };
+
       const handle = {
         get size() {
           return size;
@@ -129,25 +174,27 @@ export function createOpfsStore(rootName = "videograbber") {
 
         /** Write an attachment (init segment) at the end, recording its order. */
         async writeAttachment(id, bytes) {
-          size = await appendBytes(dir, name, bytes);
+          size = await appendBytes(dir, name, bytes, size);
           meta.size = size;
           meta.seq.push(id);
-          await writeMeta(dir, name, meta);
+          seqDirty = true;
+          await flushMeta();
         },
 
         /** Write a segment (or a direct-file chunk) at the end, in call order. */
         async write(writeId, bytes) {
-          size = await appendBytes(dir, name, bytes);
+          size = await appendBytes(dir, name, bytes, size);
           meta.size = size;
           meta.seq.push(writeId);
-          await writeMeta(dir, name, meta);
+          seqDirty = true;
+          await flushMeta();
         },
 
         /** Direct downloads append without recording per-chunk ids. */
         async append(bytes) {
-          size = await appendBytes(dir, name, bytes);
+          size = await appendBytes(dir, name, bytes, size);
           meta.size = size;
-          await writeMeta(dir, name, meta);
+          await flushMeta();
         },
 
         /**
@@ -181,10 +228,13 @@ export function createOpfsStore(rootName = "videograbber") {
           }
           // Cuts below the recorded boundary leave write ids that no longer
           // describe anything on disk.
-          if (keep < recordedSize) meta.seq = [];
+          if (keep < recordedSize) {
+            meta.seq = [];
+            seqDirty = true;
+          }
           size = keep;
           meta.size = keep;
-          await writeMeta(dir, name, meta);
+          await flushMeta();
         },
 
         /**
@@ -225,7 +275,10 @@ export function createOpfsStore(rootName = "videograbber") {
         },
 
         async close() {
-          await writeMeta(dir, name, meta);
+          // Always land the final sidecar: a pending debounce must not outlive
+          // the handle, or a resume would read a stale seq.
+          seqDirty = true;
+          await flushMeta(true);
         },
       };
 

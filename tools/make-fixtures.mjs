@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ---------------------------------------------------------------------------
-// Fixture generator for the Video Grabber acceptance tests.
+// Fixture generator for the Magpie acceptance tests.
 //
 // Produces deterministic media fixtures under tests/fixtures/. Every fixture is
 // derived from ONE source clip so byte-for-byte comparisons between what the

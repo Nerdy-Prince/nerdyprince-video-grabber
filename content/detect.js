@@ -20,8 +20,8 @@
 
 (() => {
   // Guard against double-injection (the SW may also inject us on demand).
-  if (window.__npVideoGrabberLoaded) return;
-  window.__npVideoGrabberLoaded = true;
+  if (window.__npMagpieLoaded) return;
+  window.__npMagpieLoaded = true;
 
   // -------------------------------------------------------------------------
   // The extension lists.
@@ -87,12 +87,32 @@
 
   const reported = new Map(); // url -> timestamp, to keep the message rate sane
   const REPORT_DEBOUNCE_MS = 1000;
+  /**
+   * How many distinct URLs to remember before the oldest are evicted.
+   *
+   * The debounce only needs recent keys, but the map was never pruned: a
+   * long-lived SPA that cycles through media URLs (infinite scroll, a player
+   * queue) grew it without bound for the life of the page.
+   */
+  const MAX_REPORTED = 2000;
+
+  function rememberReport(key, now) {
+    reported.set(key, now);
+    if (reported.size <= MAX_REPORTED) return;
+    const cutoff = [...reported.values()].sort((a, b) => a - b)[Math.floor(reported.size / 2)];
+    for (const [k, t] of reported) if (t < cutoff) reported.delete(k);
+  }
 
   let drmReported = new Set();
+  const MAX_DRM = 500;
 
   function post(obj) {
     try {
-      chrome.runtime.sendMessage(obj);
+      // With no receiver (the service worker asleep during page load) this
+      // returns a rejected promise; left unhandled it surfaces as an uncaught
+      // error in the page's own console.
+      const p = chrome.runtime.sendMessage(obj);
+      if (p && typeof p.catch === "function") p.catch(() => {});
     } catch {
       // The extension was reloaded or the context is being torn down.
     }
@@ -135,7 +155,7 @@
     const key = abs;
     const now = Date.now();
     if (reported.has(key) && now - reported.get(key) < REPORT_DEBOUNCE_MS) return;
-    reported.set(key, now);
+    rememberReport(key, now);
 
     post({
       type: "DETECTED",
@@ -195,6 +215,7 @@
     const abs = absolute(url);
     const sig = `${abs}|${reason}`;
     if (drmReported.has(sig)) return;
+    if (drmReported.size >= MAX_DRM) drmReported = new Set();
     drmReported.add(sig);
     post({ type: "DRM_SIGNAL", url: abs, reason, pageUrl: location.href, inFrame: window.top !== window });
   }
@@ -294,6 +315,17 @@
     if (el.__npDrmWatched) return;
     el.__npDrmWatched = true;
 
+    // A short-lived element (a player swapped on every channel change) must not
+    // leave a 500 ms interval running after it is gone: the timer stops itself
+    // once the element is detached.
+    const attached = () => {
+      try {
+        return el.isConnected !== false;
+      } catch {
+        return false;
+      }
+    };
+
     // The Encrypted Media Extensions event: the definitive DRM signal.
     el.addEventListener("encrypted", () => {
       reportDrm(el.currentSrc || el.src, 'media element fired the "encrypted" event (EME)');
@@ -318,11 +350,12 @@
         if (el.mediaKeys) {
           reportDrm(el.currentSrc || el.src, "HTMLMediaElement.mediaKeys is set (EME/DRM)");
           clearInterval(timer);
+          return;
         }
       } catch {
         /* ignore */
       }
-      if (checks > 20) clearInterval(timer); // ~10s of watching is plenty
+      if (checks > 20 || !attached()) clearInterval(timer); // ~10s of watching is plenty
     }, 500);
   }
 
@@ -397,6 +430,7 @@
     try {
       for (const el of deepElements(document.documentElement || document)) {
         const tag = el.tagName;
+        if (el.shadowRoot) observeShadow(el.shadowRoot);
         safely(() => {
           if (tag === "VIDEO" || tag === "AUDIO") {
             scanMediaElement(el);
@@ -546,13 +580,40 @@
     scanResourceTiming();
   }
 
+  /**
+   * Observe open shadow roots too.
+   *
+   * Media injected later inside a shadow root used to be invisible once the
+   * eight timed passes ended: the document observer never saw mutations inside a
+   * shadow root. Each newly seen open root gets its own observer, so a late
+   * shadow-DOM player is caught exactly like a light-DOM one.
+   */
+  const shadowObserved = new WeakSet();
+  function observeShadow(root) {
+    if (!root || shadowObserved.has(root)) return;
+    try {
+      shadowObserved.add(root);
+      const obs = new MutationObserver(onMutations);
+      obs.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["src", "srcset", "data-src"],
+      });
+    } catch {
+      /* a detached or closed root */
+    }
+  }
+
+  function onMutations(mutations) {
+    for (const m of mutations) {
+      if (m.type === "attributes") return scheduleScan();
+      if (m.addedNodes && m.addedNodes.length) return scheduleScan();
+    }
+  }
+
   function startObserver() {
-    const obs = new MutationObserver((mutations) => {
-      for (const m of mutations) {
-        if (m.type === "attributes") return scheduleScan();
-        if (m.addedNodes && m.addedNodes.length) return scheduleScan();
-      }
-    });
+    const obs = new MutationObserver(onMutations);
     obs.observe(document.documentElement || document, {
       childList: true,
       subtree: true,

@@ -3,7 +3,7 @@
 //
 // Three facts about MV3 make naive CDP tests wrong, and each has burned a run:
 //
-//  1. Content scripts run in an ISOLATED world. `window.__npVideoGrabberLoaded`
+//  1. Content scripts run in an ISOLATED world. `window.__npMagpieLoaded`
 //     is set in that world and is invisible to `Runtime.evaluate` from the page.
 //     Verify detection through chrome.storage.session instead.
 //
@@ -21,7 +21,7 @@ import { spawn } from "node:child_process";
 import { launchWithExtension, fetchJson, Page } from "./cdp.mjs";
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-export const EXT_NAME = "NerdyPrince Video Grabber";
+export const EXT_NAME = "Magpie — Video & Stream Grabber";
 
 export const PORTS = {
   fixture: 8333,

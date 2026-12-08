@@ -100,11 +100,7 @@ export async function withRetry(fn, opts = {}) {
   throw lastErr;
 }
 
-/**
- * A fetch with a hard timeout. MV3 fetch has no per-request timeout, and one
- * stalled socket otherwise hangs a job forever.
- */
-export async function fetchWithTimeout(url, init = {}, timeoutMs = RETRY_DEFAULTS.timeoutMs) {
+export async function fetchWithTimeout(url, init = {}, timeoutMs = RETRY_DEFAULTS.timeoutMs, fetchImpl = fetch) {
   const ac = new AbortController();
   const outer = init.signal;
   let onOuterAbort;
@@ -114,20 +110,149 @@ export async function fetchWithTimeout(url, init = {}, timeoutMs = RETRY_DEFAULT
     outer.addEventListener("abort", onOuterAbort, { once: true });
   }
   const timer = setTimeout(() => ac.abort(), timeoutMs);
+  // Cleared the moment the response settles, so it never outlives the request
+  // and never keeps a Node test process alive.
   try {
-    return await fetch(url, { ...init, signal: ac.signal });
+    const res = await fetchImpl(url, { ...init, signal: ac.signal });
+    // Expose a way to classify a later body abort as our timeout.
+    Object.defineProperty(res, "__classifyAbort", {
+      value: (err) => mapAbort(err, ac, outer, timeoutMs),
+      enumerable: false,
+    });
+    return res;
   } catch (err) {
-    if (ac.signal.aborted && !(outer && outer.aborted)) {
-      const e = new Error(`request timed out after ${timeoutMs}ms`);
-      e.name = "TimeoutError";
-      e.code = "TIMEOUT";
-      e.retryable = true;
-      throw e;
-    }
-    throw err;
+    throw mapAbort(err, ac, outer, timeoutMs);
   } finally {
     clearTimeout(timer);
     if (outer && onOuterAbort) outer.removeEventListener("abort", onOuterAbort);
+  }
+}
+
+function mapAbort(err, ac, outer, timeoutMs) {
+  const externallyAborted = outer && outer.aborted;
+  if ((ac.signal.aborted || (err && (err.name === "AbortError" || err.name === "TimeoutError"))) && !externallyAborted) {
+    const e = new Error(`request timed out after ${timeoutMs}ms`);
+    e.name = "TimeoutError";
+    e.code = "TIMEOUT";
+    e.retryable = true;
+    return e;
+  }
+  return err;
+}
+
+/**
+ * Yield a response body as chunks, with a per-read idle ceiling.
+ *
+ * The header timeout cannot catch a body that stalls mid-stream, so each read
+ * races a timer. The timer is cleared as soon as the read settles and is never
+ * left pending, so it cannot keep a process alive after the tests finish.
+ */
+export async function* timedChunks(res, timeoutMs = RETRY_DEFAULTS.timeoutMs) {
+  const body = res.body;
+  if (!body) return;
+  const reader = typeof body.getReader === "function" ? body.getReader() : null;
+  const iter = reader
+    ? null
+    : typeof body[Symbol.asyncIterator] === "function"
+      ? body[Symbol.asyncIterator]()
+      : null;
+  if (!reader && !iter) return;
+  try {
+    for (;;) {
+      const step = await withIdleTimeout(reader ? reader.read() : iter.next(), timeoutMs, () => {
+        try {
+          reader && reader.cancel();
+        } catch {
+          /* ignore */
+        }
+      });
+      if (step.done) return;
+      yield step.value;
+    }
+  } finally {
+    try {
+      if (reader) reader.releaseLock?.();
+      else iter?.return?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function withIdleTimeout(promise, ms, onTimeout) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => {
+      try {
+        onTimeout && onTimeout();
+      } catch {
+        /* ignore */
+      }
+      const e = new Error(`body stalled for ${ms}ms`);
+      e.name = "TimeoutError";
+      e.code = "TIMEOUT";
+      e.retryable = true;
+      reject(e);
+    }, ms);
+    promise.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (err) => {
+        clearTimeout(t);
+        reject(err);
+      }
+    );
+  });
+}
+
+/** Read a whole response body, with the idle guard and a hard size ceiling. */
+export async function readBody(res, limit = 64 * 1024 * 1024) {
+  try {
+    if (res.body && typeof res.body.getReader === "function") {
+      const parts = [];
+      let total = 0;
+      for await (const chunk of timedChunks(res)) {
+        total += chunk.length;
+        if (total > limit) {
+          const e = new Error(`response larger than ${limit} bytes`);
+          e.code = "UNSUPPORTED_FORMAT";
+          throw e;
+        }
+        parts.push(chunk);
+      }
+      const out = new Uint8Array(total);
+      let at = 0;
+      for (const p of parts) {
+        out.set(p, at);
+        at += p.length;
+      }
+      return out;
+    }
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > limit) {
+      const e = new Error(`response larger than ${limit} bytes`);
+      e.code = "UNSUPPORTED_FORMAT";
+      throw e;
+    }
+    return new Uint8Array(buf);
+  } catch (err) {
+    throw res.__classifyAbort ? res.__classifyAbort(err) : err;
+  }
+}
+
+/** Read a whole response body as text, with the same idle guard. */
+export async function readText(res, limit = 8 * 1024 * 1024) {
+  try {
+    if (res.body && typeof res.body.getReader === "function") {
+      const bytes = await readBody(res, limit);
+      return new TextDecoder().decode(bytes);
+    }
+    const text = await res.text();
+    if (text.length > limit) throw new Error(`text larger than ${limit} chars`);
+    return text;
+  } catch (err) {
+    throw res.__classifyAbort ? res.__classifyAbort(err) : err;
   }
 }
 

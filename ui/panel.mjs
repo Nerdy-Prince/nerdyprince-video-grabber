@@ -37,7 +37,7 @@ import { KIND, classify, extOf, isAudioOnlyExt } from "../core/classify.mjs";
 // ---------------------------------------------------------------------------
 
 /** OPFS root the offscreen document writes finished files into. */
-const OPFS_ROOT = "videograbber";
+const OPFS_ROOT = "magpie";
 /** Above this many segments the job rail switches from ticks to a plain fill. */
 const TICK_LIMIT = 64;
 /** Hover intent before the peek window opens. Long enough that a pointer
@@ -225,7 +225,7 @@ let windowId = -1;
 let tabPinned = false;
 let scanItems = [];
 let jobs = [];
-let settings = { subfolder: "VideoGrabber", concurrency: 4, liveMaxSec: 0 };
+let settings = { subfolder: "Magpie", concurrency: 4, liveMaxSec: 0 };
 
 let scanBusy = false;
 let scanBusyAt = 0;
@@ -270,6 +270,7 @@ let playerLive = false;
 let previewOpen = false;
 let previewSeq = 0;
 let previewUrls = [];
+let previewReturnFocus = null;
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -525,6 +526,8 @@ function setScanBusy(on) {
       scanBusy = false;
     }
   }
+  document.body.classList.toggle("is-scanning", scanBusy);
+  el.scanSummary && setAttr(el.scanSummary, "aria-busy", scanBusy ? "true" : "false");
   renderSummary();
 }
 
@@ -581,62 +584,88 @@ function createItemRow(key) {
     note: "",
   };
 
-  actions.addEventListener("click", (event) => onItemAction(row, event));
-  // The whole row is the hover target, except its controls: a pointer that
-  // arrives on Download is asking for a file, not for a picture. The one control
-  // that *is* the peek is its own slot. A 54px tile is a small thing to aim at,
-  // and the pointer usually arrives on the row long before it reaches the strip;
-  // intent plus the delay is what keeps the window from flashing open while the
-  // pointer is only passing through.
-  let hovered = null;
-  li.addEventListener("pointerover", (event) => {
-    hovered = event.target;
-    if (overPeekControl(hovered) || peekPointOnWindow(row, event)) peekAway(row);
-    else peekWant(row);
+  // Interaction is delegated once to the list — see `bindListEvents`.
+  return row;
+}
+
+/**
+ * Bind the row interaction once, on the list.
+ *
+ * The old shape bound six pointer/focus listeners plus a click, a keydown and a
+ * change handler per row — thousands of closures on a page with hundreds of
+ * sources. One listener per event type on `#items` is enough: the row is found
+ * from the event target via the `data-key` it already carries.
+ */
+function bindListEvents() {
+  const itemsList = el.items;
+  if (!itemsList) return;
+
+  const rowOf = (event) => {
+    const node = event.target && event.target.closest ? event.target.closest(".item") : null;
+    return node ? itemRows.get(node.dataset.key) : null;
+  };
+  const peekTileOf = (event) =>
+    event.target.closest && event.target.closest("[data-peek]");
+
+  itemsList.addEventListener("pointerover", (event) => {
+    const r = rowOf(event);
+    if (!r) return;
+    r.hovered = event.target;
+    if (overPeekControl(r.hovered) || peekPointOnWindow(r, event)) peekAway(r);
+    else peekWant(r);
   });
-  li.addEventListener("pointerenter", (event) => {
-    // A real pointer reports `pointerover` first, so `hovered` is the element it
-    // actually landed on. A synthetic enter (the probes) reports nothing and
-    // counts as the row itself.
-    if (overPeekControl(hovered) || peekPointOnWindow(row, event)) peekAway(row);
-    else peekWant(row);
+  itemsList.addEventListener("pointerout", (event) => {
+    const r = rowOf(event);
+    if (!r) return;
+    const to = event.relatedTarget;
+    if (to && r.li.contains(to)) return;
+    r.hovered = null;
+    peekDrop(r);
   });
-  li.addEventListener("pointerleave", () => {
-    hovered = null;
-    peekDrop(row);
-  });
-  // The open window is a child of the row, so the pointer can rest on it while
-  // being geometrically outside the row — and `:hover` would keep the window
-  // alive over a neighbour, blocking it. Position decides, not the DOM.
-  li.addEventListener("pointermove", (event) => {
-    if (peek.row !== row) return;
-    const tile = row.refs.peek;
+  itemsList.addEventListener("pointermove", (event) => {
+    const r = rowOf(event);
+    if (!r || peek.row !== r) return;
+    const tile = r.refs.peek;
     if (!tile || !tile.classList.contains("is-live") || !tile.contains(event.target)) return;
-    const box = li.getBoundingClientRect();
+    const box = r.li.getBoundingClientRect();
     if (event.clientY < box.top || event.clientY > box.bottom) peekStop();
   });
-  li.addEventListener("focusin", (event) => {
-    if (overPeekControl(event.target)) peekAway(row);
-    else peekWant(row);
+  itemsList.addEventListener("focusin", (event) => {
+    const r = rowOf(event);
+    if (!r) return;
+    if (overPeekControl(event.target)) peekAway(r);
+    else peekWant(r);
   });
-  li.addEventListener("focusout", () => peekDrop(row));
-  if (row.refs.peek) {
-    row.refs.peek.addEventListener("click", () => openPreviewFor(row));
-    row.refs.peek.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        openPreviewFor(row);
-      }
-    });
-  }
-  if (row.refs.variant) {
-    row.refs.variant.addEventListener("change", () => {
-      renderItemFrame(row);
-      if (peek.row === row) peekRestart();
-    });
-  }
-
-  return row;
+  itemsList.addEventListener("focusout", (event) => {
+    const r = rowOf(event);
+    if (!r) return;
+    const to = event.relatedTarget;
+    if (to && r.li.contains(to)) return;
+    peekDrop(r);
+  });
+  itemsList.addEventListener("click", (event) => {
+    const r = rowOf(event);
+    if (!r) return;
+    if (peekTileOf(event)) {
+      openPreviewFor(r);
+      return;
+    }
+    onItemAction(r, event);
+  });
+  itemsList.addEventListener("keydown", (event) => {
+    const r = rowOf(event);
+    if (!r) return;
+    if (peekTileOf(event) && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      openPreviewFor(r);
+    }
+  });
+  itemsList.addEventListener("change", (event) => {
+    const r = rowOf(event);
+    if (!r || !event.target.classList.contains("variant")) return;
+    renderItemFrame(r);
+    if (peek.row === r) peekRestart();
+  });
 }
 
 function updateItemRow(row, item) {
@@ -1157,6 +1186,9 @@ function peekWindowSize(view) {
   return { width, height: Math.round((width * 9) / 16) };
 }
 
+/** The peek's resting tile: a small square chip, not a fixed 16:9 box. */
+const PEEK_TILE = 40;
+
 /** Top edge that keeps the open window clear of its own row's action strip. The
  *  window is taller than a row, so centring it on one always buries the strip:
  *  the download button the pointer is heading for sat under the picture, which
@@ -1266,6 +1298,8 @@ function animatePeekBox(tile, mutate) {
 function openPeekBox(row) {
   const tile = row && row.refs.peek;
   if (!tile) return;
+  // FLIP from the 40×40 chip to the video-sized window, so the checkout reads as
+  // the chip growing rather than as a box appearing from nowhere.
   animatePeekBox(tile, () => {
     const size = peekWindowSize(peekViewport());
     tile.style.width = `${size.width}px`;
@@ -1296,6 +1330,9 @@ function paintPeekTile(row) {
   // The slot is what the strip lays out, so it is what gets hidden: no tile at
   // all is better than a tile that promises nothing (audio and DRM rows).
   setHidden(row.refs.peekSlot || tile, !playable);
+  // A non-previewable row must not be a tab stop either; aria-disabled alone
+  // still leaves the element focusable.
+  tile.tabIndex = playable ? 0 : -1;
   // The glyph is the resting state of the tile and the "working on it" state
   // once the window is open; it only steps aside for actual moving pixels.
   if (row.refs.idle) setHidden(row.refs.idle, peek.row === row && peek.playing);
@@ -1911,6 +1948,9 @@ async function openPreview(row) {
   const token = ++previewSeq;
   previewOpen = true;
   el.preview.hidden = false;
+  // Remember what had focus so closing returns the user to the row they opened.
+  previewReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  setTimeout(() => el.previewClose && el.previewClose.focus(), 0);
   setHidden(el.previewMsg, true);
   setText(el.previewTitle, itemTitle(item));
   setText(el.previewNote, STR.prepLoading);
@@ -2029,6 +2069,16 @@ function closePreview() {
   if (activeRow) {
     activeRow.li.classList.remove("is-expanded");
     activeRow = null;
+  }
+  // Return focus to whatever opened the room, so the keyboard is not lost.
+  const back = previewReturnFocus;
+  previewReturnFocus = null;
+  if (back && back.isConnected) {
+    try {
+      back.focus();
+    } catch {
+      /* gone */
+    }
   }
 }
 
@@ -2258,6 +2308,11 @@ function renderRail(row, job) {
   if (rail.classList.contains("is-live") !== liveTape) rail.classList.toggle("is-live", liveTape);
 
   setHidden(rail, live && !total && !liveTape);
+  // Screen readers get the same number the rail shows visually.
+  const ariaNow = percent == null ? 0 : Math.max(0, Math.min(100, Math.round(percent * 10) / 10));
+  setAttr(rail, "aria-valuenow", liveTape ? "0" : String(ariaNow));
+  if (liveTape) setAttr(rail, "aria-valuetext", "recording");
+  else setAttr(rail, "aria-valuetext", `${ariaNow}%`);
   if (liveTape) return;
 
   // Tick mode draws one mark per segment, so the rail reads as a capture strip.
@@ -2590,7 +2645,7 @@ function applySettings(next) {
   settings = { ...settings, ...next };
 
   if (el.subfolder && document.activeElement !== el.subfolder) {
-    const value = str(settings.subfolder) || "VideoGrabber";
+    const value = str(settings.subfolder) || "Magpie";
     if (el.subfolder.value !== value) el.subfolder.value = value;
   }
   if (el.concurrency) {
@@ -2613,7 +2668,7 @@ async function saveSettings() {
   settingsTimer = 0;
   const next = {
     ...settings,
-    subfolder: (el.subfolder && el.subfolder.value.trim()) || "VideoGrabber",
+    subfolder: (el.subfolder && el.subfolder.value.trim()) || "Magpie",
     concurrency: clamp(Math.round(num(el.concurrency && Number(el.concurrency.value)) || 4), 1, 8),
     liveMaxSec: clamp(Math.round(num(el.liveCap && Number(el.liveCap.value))), 0, 600),
   };
@@ -3042,6 +3097,7 @@ function onStorageChanged(changes, area) {
 
 async function boot() {
   bind();
+  bindListEvents();
   watchTabs();
   paintSkeletons();
 

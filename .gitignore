@@ -13,3 +13,12 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Build output
+/dist/
+*.crx
+*.pem
+
+# Env
+.env
+.env.*

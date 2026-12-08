@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The test fixtures are generated, not committed (they are ~12 MB of
+      # media). ffmpeg is what builds them, so CI installs it and regenerates
+      # them deterministically with the same tool that authored them.
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Generate fixtures
+        run: npm run fixtures
+
+      - name: Lint (syntax, extension drift, manifest, MV3)
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test

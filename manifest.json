@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "NerdyPrince Video Grabber",
-  "short_name": "Video Grabber",
-  "version": "2.1.0",
+  "name": "Magpie — Video & Stream Grabber",
+  "short_name": "Magpie",
+  "version": "3.0.0",
   "author": "Nerdy Prince (https://github.com/Nerdy-Prince)",
-  "homepage_url": "https://github.com/Nerdy-Prince/nerdyprince-video-grabber",
-  "description": "Detects and downloads videos on any page — direct files, HLS (incl. AES-128) and static DASH — with a side-panel preview, resumable jobs and verified output.",
+  "homepage_url": "https://github.com/Nerdy-Prince/nerdy-prince-magpie",
+  "description": "Magpie collects the videos on any page — direct files, HLS (incl. AES-128) and static DASH — with a live side-panel preview, resumable verified downloads, and live HLS recording.",
   "minimum_chrome_version": "116",
 
   "permissions": [
@@ -15,7 +15,6 @@
     "unlimitedStorage",
     "tabs",
     "scripting",
-    "activeTab",
     "contextMenus",
     "offscreen",
     "sidePanel",
@@ -44,16 +43,12 @@
   },
 
   "action": {
-    "default_title": "NerdyPrince Video Grabber",
-    "default_icon": {
-      "16": "icons/icon16.png",
-      "48": "icons/icon48.png",
-      "128": "icons/icon128.png"
-    }
+    "default_title": "Magpie — Video & Stream Grabber"
   },
 
   "icons": {
     "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
@@ -62,10 +57,5 @@
     "extension_pages": "script-src 'self'; object-src 'self'"
   },
 
-  "web_accessible_resources": [
-    {
-      "resources": ["lib/Inter-Variable.ttf", "lib/watermark.js", "lib/hls.min.js"],
-      "matches": ["<all_urls>"]
-    }
-  ]
+  "web_accessible_resources": []
 }

@@ -1034,7 +1034,7 @@ test("the download folder keeps its nesting and refuses to climb out", () => {
   assert.equal(sanitizeSubfolder("NerdyPrince/proof"), "NerdyPrince/proof");
   assert.equal(sanitizeSubfolder("Videos\\NerdyPrince"), "Videos/NerdyPrince");
   assert.equal(sanitizeSubfolder("a//b///c"), "a/b/c");
-  assert.equal(sanitizeSubfolder("VideoGrabber"), "VideoGrabber");
+  assert.equal(sanitizeSubfolder("Magpie"), "Magpie");
 
   // Traversal and hidden files are dropped segment by segment.
   assert.equal(sanitizeSubfolder("../etc"), "etc");
